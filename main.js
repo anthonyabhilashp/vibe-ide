@@ -449,10 +449,26 @@ const ENV_DEFAULTS = {
   JIRA_EMAIL: '',
 };
 
+const ENV_ALIASES = {
+  JIRA_TOKEN: ['JIRA_API_TOKEN'],
+  JIRA_BASE_URL: ['JIRA_URL'],
+  CONFLUENCE_TOKEN: ['CONFLUENCE_API_TOKEN'],
+  CONFLUENCE_BASE_URL: ['CONFLUENCE_URL'],
+  GITLAB_TOKEN: ['GITLAB_API_TOKEN', 'GITLAB_PRIVATE_TOKEN'],
+  GITLAB_BASE_URL: ['GITLAB_URL'],
+};
+
 function nonEmptyEnvVars() {
   const out = {};
   for (const [k, v] of Object.entries(envVars)) {
     if (typeof v === 'string' && v.trim() !== '') out[k] = v;
+  }
+  for (const [src, aliases] of Object.entries(ENV_ALIASES)) {
+    if (out[src]) {
+      for (const alias of aliases) {
+        if (!out[alias]) out[alias] = out[src];
+      }
+    }
   }
   return out;
 }
@@ -550,7 +566,10 @@ function findWhisperBinary() {
 }
 
 function whisperModelPath() {
-  return path.join(os.homedir(), '.cache', 'vibe-ide', 'ggml-base.en.bin');
+  const dir = path.join(os.homedir(), '.cache', 'vibe-ide');
+  const preferred = path.join(dir, 'ggml-small.en-q5_1.bin');
+  if (fs.existsSync(preferred)) return preferred;
+  return path.join(dir, 'ggml-base.en.bin');
 }
 
 function writeWavFile(filePath, float32Samples, sampleRate) {

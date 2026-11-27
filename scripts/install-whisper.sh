@@ -5,8 +5,8 @@
 set -e
 
 MODEL_DIR="$HOME/.cache/vibe-ide"
-MODEL_FILE="$MODEL_DIR/ggml-base.en.bin"
-MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+MODEL_FILE="$MODEL_DIR/ggml-small.en-q5_1.bin"
+MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin"
 
 # 1. whisper-cli binary
 if command -v whisper-cli >/dev/null 2>&1 || command -v whisper-cpp >/dev/null 2>&1; then
@@ -24,12 +24,12 @@ else
   brew install whisper-cpp
 fi
 
-# 2. Model file (~150MB)
+# 2. Model file (~190MB)
 if [ -f "$MODEL_FILE" ]; then
   echo "Whisper model already at $MODEL_FILE"
 else
   mkdir -p "$MODEL_DIR"
-  echo "Downloading whisper base.en model (~150MB) to $MODEL_FILE..."
+  echo "Downloading whisper small.en-q5_1 model (~190MB) to $MODEL_FILE..."
   curl -L --progress-bar -o "$MODEL_FILE" "$MODEL_URL"
 fi
 
