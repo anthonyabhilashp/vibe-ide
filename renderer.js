@@ -93,6 +93,7 @@ const buildArea = document.getElementById('prompts-build');
 const testArea = document.getElementById('prompts-test');
 const syncArea = document.getElementById('prompts-sync');
 const mrDescArea = document.getElementById('prompts-mrdesc');
+const shipArea = document.getElementById('prompts-ship');
 const deployArea = document.getElementById('prompts-deploy');
 const superReviewArea = document.getElementById('prompts-superreview');
 const designPromptArea = document.getElementById('prompts-design');
@@ -114,6 +115,7 @@ document.getElementById('prompts-btn').addEventListener('click', async () => {
   testArea.value = p.testPrompt || '';
   syncArea.value = p.syncPrompt || '';
   mrDescArea.value = p.mrDescPrompt || '';
+  shipArea.value = p.shipPrompt || '';
   deployArea.value = p.deployPrompt || '';
   superReviewArea.value = p.superReviewPrompt || '';
   designPromptArea.value = p.designPrompt || '';
@@ -131,6 +133,7 @@ document.getElementById('prompts-save').addEventListener('click', async () => {
     testPrompt: testArea.value,
     syncPrompt: syncArea.value,
     mrDescPrompt: mrDescArea.value,
+    shipPrompt: shipArea.value,
     deployPrompt: deployArea.value,
     superReviewPrompt: superReviewArea.value,
     designPrompt: designPromptArea.value,
@@ -145,6 +148,7 @@ document.getElementById('prompts-reset').addEventListener('click', async () => {
   testArea.value = updated.testPrompt || '';
   syncArea.value = updated.syncPrompt || '';
   mrDescArea.value = updated.mrDescPrompt || '';
+  shipArea.value = updated.shipPrompt || '';
   deployArea.value = updated.deployPrompt || '';
   superReviewArea.value = updated.superReviewPrompt || '';
   designPromptArea.value = updated.designPrompt || '';
@@ -382,14 +386,14 @@ async function mountTab(cell, slotId, project, role) {
     macOptionIsMeta: true,
     linkHandler: {
       activate: (_event, text) => {
-        if (text) window.api.openExternal(text);
+        if (text) openUrlOnce(text);
       },
     },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(pane);
-  registerUrlLinkProvider(term);
+  registerUrlLinkProvider(term, pane);
 
   await new Promise((r) => requestAnimationFrame(r));
   try { fit.fit(); } catch (_) {}
@@ -418,9 +422,11 @@ async function mountTab(cell, slotId, project, role) {
     updateReplyButtonState(slotId);
   });
 
-  pane.addEventListener('mousedown', () => {
+  pane.addEventListener('mousedown', (e) => {
     setActiveSlot(slotId);
-    term.focus();
+    if (!e.target.classList || !e.target.classList.contains('xterm-viewport')) {
+      term.focus();
+    }
   });
 
   terms.set(key, { term, fit, pane, slotId, role });
@@ -441,66 +447,161 @@ async function mountTab(cell, slotId, project, role) {
   }
 }
 
-function registerUrlLinkProvider(term) {
-  if (typeof term.registerLinkProvider !== 'function') return;
-  const URL_RE = /https?:\/\/[^\s<>"'`]+/g;
-  term.registerLinkProvider({
-    provideLinks(bufferLineNumber, callback) {
-      const buf = term.buffer.active;
-      const lineIdx = bufferLineNumber - 1;
-      if (lineIdx < 0 || lineIdx >= buf.length) return callback(undefined);
+let lastOpenedUrlAt = 0;
+let lastOpenedUrl = '';
+function openUrlOnce(url) {
+  if (!url) return;
+  const now = Date.now();
+  if (url === lastOpenedUrl && now - lastOpenedUrlAt < 500) return;
+  lastOpenedUrl = url;
+  lastOpenedUrlAt = now;
+  window.api.openExternal(url);
+}
 
-      // Find full logical line across soft-wrapped rows
-      let startRow = lineIdx;
-      while (startRow > 0 && buf.getLine(startRow)?.isWrapped) startRow--;
-      let endRow = lineIdx;
-      while (endRow + 1 < buf.length && buf.getLine(endRow + 1)?.isWrapped) endRow++;
+function trimUrlTrailing(url) {
+  let u = url;
+  while (u.length > 0 && /[.,:;!?'"\]}>]/.test(u[u.length - 1])) u = u.slice(0, -1);
+  while (u.endsWith(')') && (u.split('(').length < u.split(')').length)) u = u.slice(0, -1);
+  return u;
+}
 
-      const rowLengths = [];
-      let fullText = '';
-      for (let r = startRow; r <= endRow; r++) {
-        const l = buf.getLine(r);
-        if (!l) break;
-        const isLast = r === endRow;
-        const s = l.translateToString(isLast);
-        rowLengths.push({ row: r + 1, start: fullText.length, len: s.length });
-        fullText += s;
+function extractUrlsForLine(buf, lineIdx) {
+  if (lineIdx < 0 || lineIdx >= buf.length) return [];
+
+  // Walk up across soft-wrapped rows or a hard-wrapped row ending with a URL
+  let startRow = lineIdx;
+  while (startRow > 0) {
+    const cur = buf.getLine(startRow);
+    const prev = buf.getLine(startRow - 1);
+    if (!cur || !prev) break;
+    if (cur.isWrapped) { startRow--; continue; }
+    const prevStr = prev.translateToString(true);
+    const curStr = cur.translateToString(true).trimStart();
+    if (/https?:\/\/[^\s<>"'`]+$/.test(prevStr) && /^[/?&#._\-A-Za-z0-9]/.test(curStr) && !/^[-*•]\s/.test(curStr)) {
+      startRow--;
+      continue;
+    }
+    break;
+  }
+
+  // Walk down across soft-wrapped rows or hard-wrapped URL continuations (max 4 rows)
+  let endRow = startRow;
+  while (endRow + 1 < buf.length && endRow - startRow < 4) {
+    const next = buf.getLine(endRow + 1);
+    const cur = buf.getLine(endRow);
+    if (!next || !cur) break;
+    if (next.isWrapped) { endRow++; continue; }
+    const curStr = cur.translateToString(true);
+    const nextStr = next.translateToString(true).trimStart();
+    if (/https?:\/\/[^\s<>"'`]+$/.test(curStr) && /^[/?&#._\-A-Za-z0-9]/.test(nextStr) && !/^[-*•]\s/.test(nextStr)) {
+      endRow++;
+      continue;
+    }
+    break;
+  }
+
+  const segments = [];
+  let fullText = '';
+  for (let r = startRow; r <= endRow; r++) {
+    const l = buf.getLine(r);
+    if (!l) break;
+    const isWrappedRow = r > startRow && l.isWrapped;
+    const raw = l.translateToString(r === endRow || !buf.getLine(r + 1)?.isWrapped);
+    const leadTrim = (r > startRow && !isWrappedRow) ? (raw.length - raw.trimStart().length) : 0;
+    const text = leadTrim > 0 ? raw.slice(leadTrim) : raw;
+    segments.push({ row: r + 1, colOffset: leadTrim, start: fullText.length, len: text.length });
+    fullText += text;
+  }
+
+  const offsetToPos = (offset) => {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (offset < seg.start + seg.len || i === segments.length - 1) {
+        return { x: seg.colOffset + (offset - seg.start) + 1, y: seg.row };
       }
+    }
+    return { x: 1, y: lineIdx + 1 };
+  };
 
-      const offsetToPos = (offset) => {
-        for (let i = 0; i < rowLengths.length; i++) {
-          const seg = rowLengths[i];
-          if (offset < seg.start + seg.len || i === rowLengths.length - 1) {
-            return { x: offset - seg.start + 1, y: seg.row };
-          }
-        }
-        return { x: 1, y: bufferLineNumber };
-      };
-
-      const links = [];
-      URL_RE.lastIndex = 0;
-      let m;
-      while ((m = URL_RE.exec(fullText)) !== null) {
-        let url = m[0];
-        // Strip trailing punctuation like ':', '.', ',', ';', ')', ']'
-        while (url.length > 0 && /[.,:;!?'"\]}>]/.test(url[url.length - 1])) {
-          url = url.slice(0, -1);
-        }
-        while (url.endsWith(')') && (url.split('(').length < url.split(')').length)) {
-          url = url.slice(0, -1);
-        }
-        if (url.length <= 8) continue;
-        const startPos = offsetToPos(m.index);
-        const endPos = offsetToPos(m.index + url.length - 1);
-        links.push({
-          range: { start: startPos, end: endPos },
-          text: url,
-          activate: (_e, text) => window.api.openExternal(text),
+  const URL_RE = /https?:\/\/[^\s<>"'`]+/g;
+  const results = [];
+  let m;
+  while ((m = URL_RE.exec(fullText)) !== null) {
+    const url = trimUrlTrailing(m[0]);
+    if (url.length <= 8) continue;
+    const mStart = m.index;
+    const mEnd = m.index + url.length - 1;
+    const startPos = offsetToPos(mStart);
+    const endPos = offsetToPos(mEnd);
+    const spans = [];
+    for (const seg of segments) {
+      const s0 = Math.max(mStart, seg.start);
+      const s1 = Math.min(mEnd, seg.start + seg.len - 1);
+      if (s0 <= s1) {
+        spans.push({
+          row: seg.row,
+          startCol: seg.colOffset + (s0 - seg.start) + 1,
+          endCol: seg.colOffset + (s1 - seg.start) + 1,
         });
       }
-      callback(links.length ? links : undefined);
-    },
-  });
+    }
+    results.push({ url, range: { start: startPos, end: endPos }, spans });
+  }
+  return results;
+}
+
+function registerUrlLinkProvider(term, pane) {
+  if (typeof term.registerLinkProvider === 'function') {
+    term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const found = extractUrlsForLine(term.buffer.active, bufferLineNumber - 1);
+        if (!found.length) return callback(undefined);
+        callback(found.map((f) => ({
+          range: f.range,
+          text: f.url,
+          activate: (_e, text) => openUrlOnce(text),
+        })));
+      },
+    });
+  }
+
+  if (!pane) return;
+  let linkDown = null;
+  pane.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.classList && e.target.classList.contains('xterm-viewport')) return;
+    linkDown = { x: e.clientX, y: e.clientY };
+  }, true);
+
+  pane.addEventListener('mouseup', (e) => {
+    if (!linkDown || e.button !== 0) { linkDown = null; return; }
+    const dx = Math.abs(e.clientX - linkDown.x);
+    const dy = Math.abs(e.clientY - linkDown.y);
+    linkDown = null;
+    if (dx > 3 || dy > 3) return;
+    if (e.target.classList && e.target.classList.contains('xterm-viewport')) return;
+
+    const screen = pane.querySelector('.xterm-screen');
+    if (!screen || !term.cols || !term.rows) return;
+    const rect = screen.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
+    if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) return;
+
+    const col = Math.floor(relX / (rect.width / term.cols)) + 1;
+    const buf = term.buffer.active;
+    const rowIdx = buf.viewportY + Math.floor(relY / (rect.height / term.rows));
+    const found = extractUrlsForLine(buf, rowIdx);
+    for (const f of found) {
+      for (const sp of f.spans) {
+        if (sp.row === rowIdx + 1 && col >= sp.startCol && col <= sp.endCol) {
+          openUrlOnce(f.url);
+          return;
+        }
+      }
+    }
+  }, true);
 }
 
 function setActiveSlot(slotId) {
@@ -601,12 +702,16 @@ function updateReplyButtonState(slotId) {
 const TAB_ACTIONS = {
   dev: [
     { id: 'init-build', icon: 'zap', label: 'Init Build', title: 'Send build prompt to anchor the build agent', fn: initBuild },
+    { id: 'loop-build-review', icon: 'refresh', label: 'Loop with Review', title: 'Auto-loop Build ↔ Review via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'dev') },
+    { id: 'ship-mr', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId, 'dev') },
     { id: 'sync-main', icon: 'refresh', label: 'Sync Main', title: 'Pull origin/main, merge, resolve conflicts, push', fn: syncMain },
     { id: 'mr-desc', icon: 'fileText', label: 'MR Description', title: 'Generate a crisp MR description from current branch diff', fn: giveMrDescription },
   ],
   review: [
     { id: 'init-review', icon: 'zap', label: 'Init Review', title: 'Send review prompt to anchor the reviewer', fn: reviewNow },
     { id: 'super-review', icon: 'shield', label: 'Super Review', title: 'Run pre-merge gate on top of the standard review', fn: superReviewNow },
+    { id: 'loop-design', icon: 'refresh', label: 'Loop with Design', title: 'Auto-loop Review ↔ Design via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'design') },
+    { id: 'loop-build', icon: 'refresh', label: 'Loop with Build', title: 'Auto-loop Review ↔ Build via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'dev') },
   ],
   test: [
     { id: 'init-test', icon: 'zap', label: 'Init Test', title: 'Anchor the test agent with the build & deploy workflow', fn: initTest },
@@ -617,6 +722,8 @@ const TAB_ACTIONS = {
   design: [
     { id: 'init-design', icon: 'zap', label: 'Init Design', title: 'Send design prompt to anchor the design agent', fn: initDesign },
     { id: 'load-ticket', icon: 'fileText', label: 'Load Ticket / Spec', title: 'Fetch a Jira, Confluence, or Bugzilla link and map requirements against the repo', fn: loadTicket },
+    { id: 'loop-design-review', icon: 'refresh', label: 'Loop with Review', title: 'Auto-loop Design ↔ Review via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'design') },
+    { id: 'ship-mr-design', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId, 'design') },
   ],
 };
 
@@ -634,6 +741,18 @@ function renderActions(cell, project) {
   const sendBtn = SEND_BUTTONS[role];
 
   let html = '';
+  const loop = activeLoops.get(slotId);
+  if (loop && !loop.stopped) {
+    const activeRoleLabel = loop.turn === 'review' ? 'Review' : (ROLE_LABELS[loop.workerRole] || loop.workerRole);
+    html += `
+      <div class="loop-pill" title="Session folder: ${escapeHtml(loop.dir)}">
+        <span class="loop-dot"></span>
+        <span>Loop ${loop.round}/${loop.maxRounds} · ${activeRoleLabel}</span>
+        <button class="loop-nudge" title="Re-send current turn prompt to ${activeRoleLabel}">↻</button>
+        <button class="loop-stop" title="Stop this cell's loop">Stop</button>
+      </div>
+    `;
+  }
   if (tabActions.length > 0) {
     html += `
       <div class="actions-dropdown">
@@ -680,6 +799,21 @@ function renderActions(cell, project) {
         sendBtn.fn(slotId);
       });
     }
+  }
+
+  const nudgeBtn = actions.querySelector('.loop-nudge');
+  if (nudgeBtn) {
+    nudgeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      nudgeReviewLoop(slotId);
+    });
+  }
+  const stopBtn = actions.querySelector('.loop-stop');
+  if (stopBtn) {
+    stopBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      stopReviewLoop(slotId, 'Loop stopped');
+    });
   }
 
   updateReplyButtonState(slotId);
@@ -775,11 +909,21 @@ async function syncMain(slotId) {
 
 async function giveMrDescription(slotId) {
   const { mrDescPrompt } = await window.api.getPrompts();
-  if (!mrDescPrompt || !mrDescPrompt.trim()) return flashMessage(slotId, 'No MR description prompt set (⚙ Prompts)');
+  if (!mrDescPrompt || !mrDescPrompt.trim()) return flashMessage(slotId, 'No MR description prompt set (Prompts)');
   const buildKey = ptyKey(slotId, 'dev');
   const text = await withEnvHint(mrDescPrompt);
   pasteAndSubmit(buildKey, text, { slotId, label: 'Build (MR description)' });
   flashTab(slotId, 'dev');
+}
+
+async function shipToMr(slotId, role = 'dev') {
+  const { shipPrompt } = await window.api.getPrompts();
+  if (!shipPrompt || !shipPrompt.trim()) return flashMessage(slotId, 'No Ship to MR prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
+  const text = await withEnvHint(shipPrompt);
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (Ship to MR)` });
+  flashTab(slotId, role);
 }
 
 async function initTest(slotId) {
@@ -1099,23 +1243,201 @@ function pasteIntoActive(slotId, text) {
   if (t) { try { t.term.focus(); } catch (_) {} }
 }
 
+const activeLoops = new Map();
+const LOOP_MAX_ROUNDS = 10;
+const LOOP_FILE_STABLE_MS = 5000;
+const LOOP_POLL_MS = 1500;
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+function refreshLoopUI(slotId) {
+  const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
+  const project = state.projects[slotId];
+  if (cell && project) renderActions(cell, project);
+}
+
+function isReviewConverged(content) {
+  if (!content) return false;
+  const firstLines = content.split(/\r?\n/).slice(0, 6).join('\n');
+  if (/STATUS\s*:\s*ISSUES/i.test(firstLines)) return false;
+  if (/STATUS\s*:\s*CONVERGED/i.test(firstLines)) return true;
+  if (/^\s*no valid issues found\.?\s*$/im.test(content.trim())) return true;
+  return false;
+}
+
+function nudgeReviewLoop(slotId) {
+  const loop = activeLoops.get(slotId);
+  if (!loop || loop.stopped || !loop.lastTargetKey || !loop.lastPrompt) return;
+  const targetRole = loop.turn === 'review' ? 'review' : loop.workerRole;
+  const roleLabel = loop.turn === 'review' ? 'Review' : loop.workerLabel;
+  pasteAndSubmit(loop.lastTargetKey, loop.lastPrompt, {
+    slotId,
+    label: `Re-sent Loop ${loop.round}/${loop.maxRounds} → ${roleLabel}`,
+    focus: false,
+    plain: true,
+  });
+  flashTab(slotId, targetRole);
+}
+
+function stopReviewLoop(slotId, message, { chime = false } = {}) {
+  const loop = activeLoops.get(slotId);
+  if (!loop) return;
+  loop.stopped = true;
+  if (loop.pollTimer) clearInterval(loop.pollTimer);
+  activeLoops.delete(slotId);
+  refreshLoopUI(slotId);
+  if (message) flashMessage(slotId, message, 4000);
+  if (chime) {
+    playDing();
+    const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
+    if (cell) {
+      cell.classList.add('notify-firing');
+      const onDismiss = () => {
+        cell.classList.remove('notify-firing');
+        cell.removeEventListener('mousedown', onDismiss);
+      };
+      cell.addEventListener('mousedown', onDismiss);
+    }
+  }
+}
+
+async function startReviewLoop(slotId, workerRole) {
+  const project = state.projects[slotId];
+  if (!project) return;
+  if (activeLoops.has(slotId)) {
+    return flashMessage(slotId, 'A loop is already running in this cell');
+  }
+  const reviewKey = ptyKey(slotId, 'review');
+  const workerKey = ptyKey(slotId, workerRole);
+  if (!terms.has(reviewKey) || !terms.has(workerKey)) {
+    return flashMessage(slotId, 'Open both tabs in this cell first');
+  }
+
+  const sess = await window.api.createBusSession(slotId, project.slug || project.name, project.folder);
+  if (!sess || !sess.ok || !sess.dir) {
+    return flashMessage(slotId, 'Failed to create loop session folder');
+  }
+
+  const loop = {
+    slotId,
+    workerRole,
+    workerLabel: ROLE_LABELS[workerRole] || workerRole,
+    maxRounds: LOOP_MAX_ROUNDS,
+    round: 1,
+    step: 1,
+    turn: 'review',
+    dir: sess.dir,
+    expectedFile: '01-review.md',
+    lastMtimeMs: 0,
+    stableSince: 0,
+    checking: false,
+    stopped: false,
+    pollTimer: null,
+  };
+  activeLoops.set(slotId, loop);
+  refreshLoopUI(slotId);
+
+  const firstFile = `${loop.dir}/${loop.expectedFile}`;
+  const reviewMsg = `Write your verified code review findings for the current branch/MR to \`${firstFile}\` (use your file-write tool; do not modify repo code). Start the file with \`STATUS: CONVERGED\` if there are no valid issues left, or \`STATUS: ISSUES\` followed by only your verified, proven issues (file:line, issue, proof, fix). Keep it crisp and never use tables.`;
+  loop.lastTargetKey = reviewKey;
+  loop.lastPrompt = reviewMsg;
+  pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop 1/${loop.maxRounds} → Review`, focus: false, plain: true });
+  flashTab(slotId, 'review');
+
+  loop.pollTimer = setInterval(() => pollReviewLoop(slotId), LOOP_POLL_MS);
+}
+
+async function pollReviewLoop(slotId) {
+  const loop = activeLoops.get(slotId);
+  if (!loop || loop.stopped || loop.checking) return;
+  loop.checking = true;
+  try {
+    const res = await window.api.checkBusTurn(loop.dir, loop.expectedFile);
+    if (loop.stopped) return;
+    if (!res || !res.exists) return;
+
+    const now = Date.now();
+    if (res.mtimeMs !== loop.lastMtimeMs) {
+      loop.lastMtimeMs = res.mtimeMs;
+      loop.stableSince = now;
+      return;
+    }
+
+    if (now - loop.stableSince < LOOP_FILE_STABLE_MS) return;
+
+    const prevFilePath = `${loop.dir}/${loop.expectedFile}`;
+    loop.lastMtimeMs = 0;
+    loop.stableSince = 0;
+
+    if (loop.turn === 'review') {
+      if (isReviewConverged(res.content)) {
+        stopReviewLoop(slotId, `Converged in ${loop.round} round${loop.round === 1 ? '' : 's'}`, { chime: true });
+        return;
+      }
+      if (loop.round >= loop.maxRounds) {
+        stopReviewLoop(slotId, `Loop reached max ${loop.maxRounds} rounds`, { chime: true });
+        return;
+      }
+
+      loop.step += 1;
+      loop.turn = 'worker';
+      loop.expectedFile = `${pad2(loop.step)}-${loop.workerRole}.md`;
+      const nextFilePath = `${loop.dir}/${loop.expectedFile}`;
+      refreshLoopUI(slotId);
+
+      const workerKey = ptyKey(slotId, loop.workerRole);
+      const workerMsg = `Read \`${prevFilePath}\`. For each valid issue, fix the code and run relevant tests. If any point is wrong or based on misreading the code, push back with exact file:line proof. When finished, write a concise summary of your fixes and any pushback to \`${nextFilePath}\`.`;
+      loop.lastTargetKey = workerKey;
+      loop.lastPrompt = workerMsg;
+      pasteAndSubmit(workerKey, workerMsg, { slotId, label: `Loop ${loop.round}/${loop.maxRounds} → ${loop.workerLabel}`, focus: false, plain: true });
+      flashTab(slotId, loop.workerRole);
+    } else {
+      loop.round += 1;
+      loop.step += 1;
+      loop.turn = 'review';
+      loop.expectedFile = `${pad2(loop.step)}-review.md`;
+      const nextFilePath = `${loop.dir}/${loop.expectedFile}`;
+      refreshLoopUI(slotId);
+
+      const reviewKey = ptyKey(slotId, 'review');
+      const reviewMsg = `Read \`${prevFilePath}\` and inspect the updated code/diff. Verify every fix and weigh any pushback honestly (withdraw findings if their proof holds). Write your updated verdict to \`${nextFilePath}\`: start with \`STATUS: CONVERGED\` if all valid issues are resolved, or \`STATUS: ISSUES\` followed by only the remaining verified issues.`;
+      loop.lastTargetKey = reviewKey;
+      loop.lastPrompt = reviewMsg;
+      pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop ${loop.round}/${loop.maxRounds} → Review`, focus: false, plain: true });
+      flashTab(slotId, 'review');
+    }
+  } finally {
+    if (loop) loop.checking = false;
+  }
+}
+
 function pasteAndSubmit(targetKey, text, opts = {}) {
   if (!terms.has(targetKey)) return;
   const t = terms.get(targetKey);
-  try { t.term.focus(); } catch (_) {}
+  if (opts.focus !== false) {
+    try { t.term.focus(); } catch (_) {}
+  }
   const safe = text.replace(/\r/g, '').replace(/\n+$/, '');
-  console.log(`[paste] -> ${targetKey} len=${safe.length}, first40="${safe.slice(0, 40)}"`);
-  const BRACKET_START = '\x1b[200~';
-  const BRACKET_END = '\x1b[201~';
-  window.api.write(targetKey, BRACKET_START + safe + BRACKET_END);
-  setTimeout(() => {
-    console.log(`[paste] -> ${targetKey} CR @ 1200ms`);
-    window.api.write(targetKey, '\r');
-  }, 1200);
-  setTimeout(() => {
-    console.log(`[paste] -> ${targetKey} CR @ 2200ms`);
-    window.api.write(targetKey, '\r');
-  }, 2200);
+  console.log(`[paste] -> ${targetKey} len=${safe.length}, plain=${!!opts.plain}, first40="${safe.slice(0, 40)}"`);
+  if (opts.plain && safe.indexOf('\n') === -1) {
+    window.api.write(targetKey, safe);
+    setTimeout(() => {
+      console.log(`[paste] -> ${targetKey} CR @ 250ms`);
+      window.api.write(targetKey, '\r');
+    }, 250);
+  } else {
+    const BRACKET_START = '\x1b[200~';
+    const BRACKET_END = '\x1b[201~';
+    window.api.write(targetKey, BRACKET_START + safe + BRACKET_END);
+    setTimeout(() => {
+      console.log(`[paste] -> ${targetKey} CR @ 1200ms`);
+      window.api.write(targetKey, '\r');
+    }, 1200);
+    setTimeout(() => {
+      console.log(`[paste] -> ${targetKey} CR @ 2200ms`);
+      window.api.write(targetKey, '\r');
+    }, 2200);
+  }
   if (opts.slotId && opts.label) {
     const preview = safe.replace(/\s+/g, ' ').trim().slice(0, 100);
     flashMessage(opts.slotId, `→ ${opts.label}: ${preview}${safe.length > 100 ? '…' : ''}`, 4000);
@@ -1296,10 +1618,12 @@ function render() {
           const entry = terms.get(key);
           if (entry) {
             // remove old listener if any (idempotent enough — DOM kept)
-            pane.onmousedown = () => {
+            pane.onmousedown = (e) => {
               document.querySelectorAll('.cell').forEach((c) => c.classList.remove('focused'));
               newCell.classList.add('focused');
-              entry.term.focus();
+              if (!e.target.classList || !e.target.classList.contains('xterm-viewport')) {
+                entry.term.focus();
+              }
             };
             entry.pane = pane;
           }
@@ -1330,6 +1654,7 @@ function render() {
 }
 
 async function removeSlot(id) {
+  stopReviewLoop(id);
   state = await window.api.removeSlot(id);
   render();
 }

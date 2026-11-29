@@ -25,4 +25,7 @@ contextBridge.exposeInMainWorld('api', {
 
   transcribe: (arrayBuf) => ipcRenderer.invoke('voice:transcribe', arrayBuf),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+
+  createBusSession: (slotId, slug, folder) => ipcRenderer.invoke('bus:createSession', { slotId, slug, folder }),
+  checkBusTurn: (dir, filename) => ipcRenderer.invoke('bus:checkTurn', { dir, filename }),
 });

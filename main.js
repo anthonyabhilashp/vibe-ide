@@ -340,7 +340,23 @@ Rules:
 - Be definitive; verify in code instead of hedging.
 - Keep it crisp and scannable. Never format responses as markdown or ASCII tables.`;
 
-let prompts = { designPrompt: DEFAULT_DESIGN_PROMPT, ticketPrompt: DEFAULT_TICKET_PROMPT, reviewPrompt: DEFAULT_REVIEW_PROMPT, buildPrompt: DEFAULT_BUILD_PROMPT, testPrompt: DEFAULT_TEST_PROMPT, syncPrompt: DEFAULT_SYNC_PROMPT, mrDescPrompt: DEFAULT_MR_DESC_PROMPT, deployPrompt: DEFAULT_DEPLOY_PROMPT, superReviewPrompt: DEFAULT_SUPER_REVIEW_PROMPT };
+const DEFAULT_SHIP_PROMPT = `Prepare this branch and ship the changes cleanly to the GitLab MR.
+
+Steps (stop and ask me if any step fails or hits an unexpected conflict):
+1. Sanity check: run \`git status\` and \`git diff --stat\`. Ensure no stray/debug/temp files, secrets, or unintended edits are included.
+2. Sync with main: run \`git fetch origin main && git merge origin/main\`. Resolve any conflicts cleanly.
+3. Verify green: run the relevant unit tests / linters for the changed packages and confirm they pass after syncing with main.
+4. Commit & push: commit any uncommitted changes with a crisp, human-authored commit message (ZERO AI attribution — no Co-Authored-By, no Claude/AI/Copilot mentions). Push the current branch to origin (NEVER force-push and NEVER push directly to main/master).
+5. Create or update the GitLab MR using the exported \`$GITLAB_BASE_URL\` and \`$GITLAB_TOKEN\` (never ask me for them):
+   - Check if an open MR already exists for this branch.
+   - If it exists, update its description (and title if needed) so it accurately reflects the full diff against \`origin/main\`.
+   - If none exists, create an open MR targeting \`main\`.
+   - Keep the MR description crisp: 1–2 sentence summary of what & why, concise high-level bullets (not a file-by-file dump), and a "Notes" section only for breaking changes, migrations, or rollout caveats. Pure human-authored tone — zero AI attribution or signatures.
+6. Report back in 3–5 crisp lines: commit hash, test result, and the clickable MR URL.
+
+Be definitive. Never format responses as markdown or ASCII tables.`;
+
+let prompts = { designPrompt: DEFAULT_DESIGN_PROMPT, ticketPrompt: DEFAULT_TICKET_PROMPT, reviewPrompt: DEFAULT_REVIEW_PROMPT, buildPrompt: DEFAULT_BUILD_PROMPT, testPrompt: DEFAULT_TEST_PROMPT, syncPrompt: DEFAULT_SYNC_PROMPT, mrDescPrompt: DEFAULT_MR_DESC_PROMPT, shipPrompt: DEFAULT_SHIP_PROMPT, deployPrompt: DEFAULT_DEPLOY_PROMPT, superReviewPrompt: DEFAULT_SUPER_REVIEW_PROMPT };
 let promptsFile;
 
 let envVars = {};
@@ -401,6 +417,7 @@ function loadPrompts() {
         if (typeof loaded.testPrompt === 'string') prompts.testPrompt = loaded.testPrompt;
         if (typeof loaded.syncPrompt === 'string') prompts.syncPrompt = loaded.syncPrompt;
         if (typeof loaded.mrDescPrompt === 'string') prompts.mrDescPrompt = loaded.mrDescPrompt;
+        if (typeof loaded.shipPrompt === 'string') prompts.shipPrompt = loaded.shipPrompt;
         if (typeof loaded.deployPrompt === 'string') prompts.deployPrompt = loaded.deployPrompt;
         if (typeof loaded.superReviewPrompt === 'string') prompts.superReviewPrompt = loaded.superReviewPrompt;
       }
@@ -678,6 +695,63 @@ function createWindow() {
     }
   });
 
+function ensureGitLocalExclude(folder, pattern) {
+  try {
+    const dotGit = path.join(folder, '.git');
+    if (!fs.existsSync(dotGit)) return;
+    let gitDir = dotGit;
+    if (fs.statSync(dotGit).isFile()) {
+      const m = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m);
+      if (!m) return;
+      gitDir = path.resolve(folder, m[1].trim());
+    }
+    const infoDir = path.join(gitDir, 'info');
+    if (!fs.existsSync(infoDir)) fs.mkdirSync(infoDir, { recursive: true });
+    const excludeFile = path.join(infoDir, 'exclude');
+    const cur = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+    const lines = cur.split(/\r?\n/).map((l) => l.trim());
+    if (!lines.includes(pattern)) {
+      const prefix = cur.length > 0 && !cur.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(excludeFile, `${prefix}${pattern}\n`);
+    }
+  } catch (_) {}
+}
+
+  ipcMain.handle('bus:createSession', (_e, { slotId, slug, folder }) => {
+    const safeSlot = sanitize(slotId || 'slot') || 'slot';
+    const safeSlug = sanitize(slug || 'project').replace(/\//g, '-') || 'project';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    let dir;
+    if (folder && fs.existsSync(folder)) {
+      ensureGitLocalExclude(folder, '.vibe-bus/');
+      dir = path.join(folder, '.vibe-bus', `${safeSlot}-${stamp}`);
+    } else {
+      dir = path.join(os.homedir(), '.vibe-ide', 'bus', `${safeSlot}-${safeSlug}-${stamp}`);
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return { ok: true, dir };
+  });
+
+  ipcMain.handle('bus:checkTurn', (_e, { dir, filename }) => {
+    try {
+      if (!dir || !filename) return { exists: false };
+      const resolved = path.resolve(dir, filename);
+      const allowedRoots = [path.join(os.homedir(), '.vibe-ide', 'bus')];
+      for (const p of Object.values(state.projects || {})) {
+        if (p && p.folder) allowedRoots.push(path.join(p.folder, '.vibe-bus'));
+      }
+      if (!allowedRoots.some((root) => resolved.startsWith(root + path.sep))) return { exists: false };
+      if (!fs.existsSync(resolved)) return { exists: false };
+      const st = fs.statSync(resolved);
+      if (!st.isFile() || st.size === 0) return { exists: false };
+      const content = fs.readFileSync(resolved, 'utf8');
+      if (!content.trim()) return { exists: false };
+      return { exists: true, mtimeMs: st.mtimeMs, size: st.size, content };
+    } catch (_) {
+      return { exists: false };
+    }
+  });
+
   ipcMain.handle('state:get', () => state);
 
   ipcMain.handle('slot:add', () => {
@@ -732,7 +806,10 @@ function createWindow() {
 
   ipcMain.handle('prompts:get', () => prompts);
 
-  ipcMain.handle('env:get', () => envVars);
+  ipcMain.handle('env:get', () => {
+    loadEnvVars();
+    return envVars;
+  });
 
   ipcMain.handle('env:save', (_e, text) => {
     const { vars, skipped } = parseEnvText(text);
@@ -749,6 +826,7 @@ function createWindow() {
     if (data && typeof data.testPrompt === 'string') prompts.testPrompt = data.testPrompt;
     if (data && typeof data.syncPrompt === 'string') prompts.syncPrompt = data.syncPrompt;
     if (data && typeof data.mrDescPrompt === 'string') prompts.mrDescPrompt = data.mrDescPrompt;
+    if (data && typeof data.shipPrompt === 'string') prompts.shipPrompt = data.shipPrompt;
     if (data && typeof data.deployPrompt === 'string') prompts.deployPrompt = data.deployPrompt;
     if (data && typeof data.superReviewPrompt === 'string') prompts.superReviewPrompt = data.superReviewPrompt;
     persistPrompts();
@@ -763,6 +841,7 @@ function createWindow() {
     prompts.testPrompt = DEFAULT_TEST_PROMPT;
     prompts.syncPrompt = DEFAULT_SYNC_PROMPT;
     prompts.mrDescPrompt = DEFAULT_MR_DESC_PROMPT;
+    prompts.shipPrompt = DEFAULT_SHIP_PROMPT;
     prompts.deployPrompt = DEFAULT_DEPLOY_PROMPT;
     prompts.superReviewPrompt = DEFAULT_SUPER_REVIEW_PROMPT;
     persistPrompts();
@@ -847,10 +926,33 @@ function createWindow() {
   });
 }
 
+function pruneOldBusSessions(maxAgeDays = 7) {
+  const roots = [path.join(os.homedir(), '.vibe-ide', 'bus')];
+  for (const p of Object.values(state.projects || {})) {
+    if (p && p.folder) roots.push(path.join(p.folder, '.vibe-bus'));
+  }
+  const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+  for (const busRoot of roots) {
+    try {
+      if (!fs.existsSync(busRoot)) continue;
+      for (const entry of fs.readdirSync(busRoot)) {
+        const full = path.join(busRoot, entry);
+        try {
+          const st = fs.statSync(full);
+          if (st.isDirectory() && st.mtimeMs < cutoff) {
+            fs.rmSync(full, { recursive: true, force: true });
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+}
+
 app.whenReady().then(async () => {
   loadState();
   loadPrompts();
   loadEnvVars();
+  pruneOldBusSessions(7);
   Menu.setApplicationMenu(null);
   createWindow();
   requestMediaAccess();
