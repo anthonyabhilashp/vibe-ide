@@ -2,13 +2,8 @@ const ROLES = ['design', 'dev', 'review', 'test'];
 const ROLE_LABELS = { design: 'Design', dev: 'Build', review: 'Review', test: 'Test' };
 const terms = new Map();
 
-const lastSelections = new Map();
 let state = { slots: [], projects: {} };
 let activeSlot = null;
-let lastCopyAt = 0;
-let lastCopyText = '';
-const paneAssumedSelection = new Map();
-let mouseDownPos = null;
 
 const gridEl = document.getElementById('grid');
 const addBtn = document.getElementById('add-btn');
@@ -21,8 +16,15 @@ const paneObserver = new ResizeObserver(() => {
     for (const [key, val] of terms) {
       if (val.pane && val.pane.offsetParent) {
         try {
+          const buf = val.term.buffer && val.term.buffer.active;
+          const wasAtBottom = !buf || buf.viewportY >= buf.baseY - 2;
           val.fit.fit();
           window.api.resize(key, val.term.cols, val.term.rows);
+          if (wasAtBottom || val.pendingScrollBottom) {
+            val.pendingScrollBottom = false;
+            val.term.scrollToBottom();
+            requestAnimationFrame(() => { try { val.term.scrollToBottom(); } catch (_) {} });
+          }
         } catch (_) {}
       }
     }
@@ -34,59 +36,6 @@ topbarEl.addEventListener('mouseenter', () => {
   gridEl.style.gridTemplateRows = '';
 });
 
-const refreshAllReplyStates = () => {
-  setTimeout(() => {
-    for (const slotId of state.slots) updateReplyButtonState(slotId);
-  }, 30);
-};
-
-document.addEventListener('mousedown', (e) => {
-  mouseDownPos = { x: e.clientX, y: e.clientY, target: e.target };
-}, true);
-
-document.addEventListener('mouseup', (e) => {
-  if (mouseDownPos) {
-    const dx = Math.abs(e.clientX - mouseDownPos.x);
-    const dy = Math.abs(e.clientY - mouseDownPos.y);
-    const dragged = dx > 3 || dy > 3;
-    const pane = mouseDownPos.target.closest && mouseDownPos.target.closest('.tab-pane');
-    if (pane) {
-      const role = pane.dataset.role;
-      const cell = pane.closest('.cell');
-      if (cell) {
-        const slotId = cell.dataset.id;
-        const key = ptyKey(slotId, role);
-        paneAssumedSelection.set(key, dragged);
-      }
-    }
-    mouseDownPos = null;
-  }
-  refreshAllReplyStates();
-}, true);
-
-document.addEventListener('keyup', refreshAllReplyStates, true);
-document.addEventListener('selectionchange', refreshAllReplyStates);
-
-document.addEventListener('copy', async () => {
-  try {
-    const text = await navigator.clipboard.readText();
-    if (text && text.trim()) {
-      lastCopyText = text;
-      lastCopyAt = Date.now();
-      if (activeSlot) {
-        const project = state.projects[activeSlot];
-        if (project) {
-          const key = ptyKey(activeSlot, project.activeTab);
-          lastSelections.set(key, text);
-        }
-      }
-    }
-  } catch (_) {}
-  refreshAllReplyStates();
-}, true);
-
-setInterval(refreshAllReplyStates, 500);
-
 const promptsModal = document.getElementById('prompts-modal');
 const reviewArea = document.getElementById('prompts-review');
 const buildArea = document.getElementById('prompts-build');
@@ -97,6 +46,7 @@ const shipArea = document.getElementById('prompts-ship');
 const deployArea = document.getElementById('prompts-deploy');
 const superReviewArea = document.getElementById('prompts-superreview');
 const designPromptArea = document.getElementById('prompts-design');
+const designReviewPromptArea = document.getElementById('prompts-designreview');
 const ticketPromptArea = document.getElementById('prompts-ticket');
 
 function showModalTab(name) {
@@ -119,6 +69,7 @@ document.getElementById('prompts-btn').addEventListener('click', async () => {
   deployArea.value = p.deployPrompt || '';
   superReviewArea.value = p.superReviewPrompt || '';
   designPromptArea.value = p.designPrompt || '';
+  designReviewPromptArea.value = p.designReviewPrompt || '';
   ticketPromptArea.value = p.ticketPrompt || '';
   promptsModal.classList.remove('hidden');
   showModalTab('design');
@@ -137,6 +88,7 @@ document.getElementById('prompts-save').addEventListener('click', async () => {
     deployPrompt: deployArea.value,
     superReviewPrompt: superReviewArea.value,
     designPrompt: designPromptArea.value,
+    designReviewPrompt: designReviewPromptArea.value,
     ticketPrompt: ticketPromptArea.value,
   });
   promptsModal.classList.add('hidden');
@@ -152,6 +104,7 @@ document.getElementById('prompts-reset').addEventListener('click', async () => {
   deployArea.value = updated.deployPrompt || '';
   superReviewArea.value = updated.superReviewPrompt || '';
   designPromptArea.value = updated.designPrompt || '';
+  designReviewPromptArea.value = updated.designReviewPrompt || '';
   ticketPromptArea.value = updated.ticketPrompt || '';
 });
 document.addEventListener('keydown', (e) => {
@@ -205,6 +158,105 @@ envModal.addEventListener('click', (e) => {
   if (e.target === envModal) envModal.classList.add('hidden');
 });
 
+const discussModal = document.getElementById('discuss-modal');
+const discussTabsEl = document.getElementById('discuss-tabs');
+const discussModeEl = document.getElementById('discuss-mode');
+const discussTopicEl = document.getElementById('discuss-topic');
+const discussErrorEl = document.getElementById('discuss-error');
+const discussStartBtn = document.getElementById('discuss-start');
+let discussTargetSlot = null;
+
+function updateDiscussStartState() {
+  const count = discussTabsEl.querySelectorAll('input:checked').length;
+  discussStartBtn.disabled = count < 2;
+  discussStartBtn.textContent = count >= 2 ? `Start (${count} tabs)` : 'Start';
+}
+
+function openDiscussModal(slotId) {
+  const project = state.projects[slotId];
+  if (!project) return;
+  if (activeLoops.has(slotId)) {
+    return flashMessage(slotId, 'A loop is already running in this cell');
+  }
+  discussTargetSlot = slotId;
+  discussErrorEl.textContent = '';
+  discussTopicEl.value = '';
+
+  const openRoles = ROLES.filter((r) => terms.has(ptyKey(slotId, r)));
+  discussTabsEl.querySelectorAll('.discuss-pill').forEach((pill) => {
+    const r = pill.dataset.role;
+    const cb = pill.querySelector('input');
+    const isOpen = openRoles.includes(r);
+    pill.classList.toggle('disabled', !isOpen);
+    cb.disabled = !isOpen;
+    cb.checked = false;
+    pill.classList.remove('selected');
+  });
+
+  const defaultMode = project.activeTab === 'design' ? 'design' : 'review';
+  discussModeEl.querySelectorAll('.discuss-pill').forEach((pill) => {
+    const rb = pill.querySelector('input');
+    const isSel = pill.dataset.mode === defaultMode;
+    rb.checked = isSel;
+    pill.classList.toggle('selected', isSel);
+  });
+
+  if (openRoles.length < 2) {
+    discussErrorEl.textContent = 'Open at least 2 tabs in this cell first.';
+  }
+  updateDiscussStartState();
+  discussModal.classList.remove('hidden');
+}
+
+discussTabsEl.addEventListener('change', (e) => {
+  const pill = e.target.closest('.discuss-pill');
+  if (pill) pill.classList.toggle('selected', e.target.checked);
+  discussErrorEl.textContent = '';
+  updateDiscussStartState();
+});
+discussModeEl.addEventListener('change', (e) => {
+  discussModeEl.querySelectorAll('.discuss-pill').forEach((pill) => {
+    pill.classList.toggle('selected', pill.querySelector('input').checked);
+  });
+});
+document.getElementById('discuss-cancel').addEventListener('click', () => {
+  discussModal.classList.add('hidden');
+  discussTargetSlot = null;
+});
+document.getElementById('discuss-start').addEventListener('click', () => {
+  if (!discussTargetSlot) return;
+  const participants = Array.from(discussTabsEl.querySelectorAll('input:checked')).map((i) => i.value);
+  if (participants.length < 2) {
+    discussErrorEl.textContent = 'Select at least 2 open tabs.';
+    return;
+  }
+  const modeInput = discussModeEl.querySelector('input:checked');
+  const mode = (modeInput && modeInput.value) || 'review';
+  const topic = discussTopicEl.value.trim();
+  const slotId = discussTargetSlot;
+  discussModal.classList.add('hidden');
+  discussTargetSlot = null;
+  startDiscussLoop(slotId, participants, mode, topic);
+});
+discussTopicEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    document.getElementById('discuss-start').click();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !discussModal.classList.contains('hidden')) {
+    discussModal.classList.add('hidden');
+    discussTargetSlot = null;
+  }
+});
+discussModal.addEventListener('click', (e) => {
+  if (e.target === discussModal) {
+    discussModal.classList.add('hidden');
+    discussTargetSlot = null;
+  }
+});
+
 function ptyKey(slotId, role) { return `${slotId}-${role}`; }
 
 function shortPath(folder) {
@@ -216,6 +268,7 @@ function shortPath(folder) {
 const ICONS = {
   zap: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
   chevronDown: '<svg class="ic" style="width:11px;height:11px;opacity:.75" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+  chevronRight: '<svg class="ic" style="width:11px;height:11px;opacity:.6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
   send: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>',
   refresh: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
   fileText: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
@@ -296,6 +349,7 @@ function buildFilledCell(id, project) {
       <div class="tab-bar">${tabsHtml}</div>
       <span class="cell-name"></span>
       <div class="cell-actions"></div>
+      <button class="auto-approve-btn" title="Auto-approve safe permission prompts in this cell (resets to OFF on restart; destructive commands still ask you)">${ICONS.shield}<span>Auto Approve</span></button>
       <button class="notify-btn" title="Notify with a chime when this cell goes idle">${ICONS.bellOn}${ICONS.bellOff}</button>
       <button class="close-btn" title="Close project (kills all its tabs)">${ICONS.x}</button>
     </div>
@@ -315,6 +369,13 @@ function buildFilledCell(id, project) {
     toggleVoice(id, voiceBtn);
   });
 
+  const autoApproveBtn = cell.querySelector('.auto-approve-btn');
+  autoApproveBtn.classList.toggle('on', autoApproveEnabled.has(id));
+  autoApproveBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleAutoApprove(id, autoApproveBtn);
+  });
+
   const notifyBtn = cell.querySelector('.notify-btn');
   if (!notifyMuted.has(id)) notifyEnabled.add(id);
   notifyBtn.classList.toggle('on', notifyEnabled.has(id));
@@ -325,7 +386,8 @@ function buildFilledCell(id, project) {
   cell.addEventListener('mouseenter', () => setActiveSlot(id));
   cell.addEventListener('mousedown', (e) => {
     if (e.target.closest('button')) return;
-    setActiveSlot(id);
+    const isViewport = !!(e.target.classList && e.target.classList.contains('xterm-viewport'));
+    setActiveSlot(id, { focus: !isViewport });
   });
 
   cell.querySelectorAll('.tab').forEach((tabEl) => {
@@ -410,21 +472,17 @@ async function mountTab(cell, slotId, project, role) {
 
   term.onData((data) => {
     window.api.write(key, data);
+    clearPermAlert(slotId, role);
     if (data.indexOf('\r') !== -1) {
       ensureAudioCtx();
       autoEnableNotify(slotId);
     }
   });
 
-  term.onSelectionChange(() => {
-    const sel = term.getSelection();
-    if (sel && sel.trim()) lastSelections.set(key, sel);
-    updateReplyButtonState(slotId);
-  });
-
   pane.addEventListener('mousedown', (e) => {
-    setActiveSlot(slotId);
-    if (!e.target.classList || !e.target.classList.contains('xterm-viewport')) {
+    const isViewport = !!(e.target.classList && e.target.classList.contains('xterm-viewport'));
+    setActiveSlot(slotId, { focus: !isViewport });
+    if (!isViewport) {
       term.focus();
     }
   });
@@ -604,22 +662,26 @@ function registerUrlLinkProvider(term, pane) {
   }, true);
 }
 
-function setActiveSlot(slotId) {
+function setActiveSlot(slotId, opts = {}) {
   const same = (activeSlot === slotId);
   activeSlot = slotId;
   document.querySelectorAll('.cell').forEach((c) => c.classList.remove('focused'));
   const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
   if (cell) cell.classList.add('focused');
-  if (!same) {
+  if (!same && opts.focus !== false) {
     const project = state.projects[slotId];
     if (project) {
       const key = ptyKey(slotId, project.activeTab);
       const t = terms.get(key);
-      if (t) { try { t.term.focus(); } catch (_) {} }
+      if (t) {
+        t.pendingScrollBottom = true;
+        try { t.term.focus(); } catch (_) {}
+        try { t.term.scrollToBottom(); } catch (_) {}
+        requestAnimationFrame(() => { try { t.term.scrollToBottom(); } catch (_) {} });
+      }
     }
   }
   updateGridLayout();
-  updateReplyButtonState(slotId);
 }
 
 function updateGridLayout() {
@@ -655,12 +717,13 @@ function showActiveTab(cell, project) {
   });
   body.querySelectorAll('.tab-pane').forEach((p) => {
     const isActive = p.dataset.role === project.activeTab;
-    p.style.display = isActive ? 'block' : 'none';
+    p.style.display = isActive ? 'flex' : 'none';
   });
   renderActions(cell, project);
   const key = ptyKey(cell.dataset.id, project.activeTab);
   const t = terms.get(key);
   if (t) {
+    t.pendingScrollBottom = true;
     try { t.fit.fit(); } catch (_) {}
     window.api.resize(key, t.term.cols, t.term.rows);
     t.term.focus();
@@ -670,102 +733,136 @@ function showActiveTab(cell, project) {
   }
 }
 
-function updateReplyButtonState(slotId) {
-  const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
-  if (!cell) return;
-  const replyBtn = cell.querySelector('.act-reply');
-  if (!replyBtn) return;
+function activeTabRole(slotId, fallback = 'dev') {
   const project = state.projects[slotId];
-  if (!project) return;
-  const activeKey = ptyKey(slotId, project.activeTab);
-  const t = terms.get(activeKey);
-  const isActiveCell = activeSlot === slotId;
-
-  const live = (t && t.term.getSelection()) ? t.term.getSelection().trim() : '';
-  const hasXtermSel = !!(t && typeof t.term.hasSelection === 'function' && t.term.hasSelection());
-
-  let browserSel = '';
-  if (isActiveCell) {
-    try {
-      const s = window.getSelection();
-      if (s && s.toString().trim()) browserSel = s.toString().trim();
-    } catch (_) {}
-  }
-
-  const recentCopy = isActiveCell && (Date.now() - lastCopyAt < 8000) && lastCopyText.trim();
-  const assumed = paneAssumedSelection.get(activeKey) || false;
-
-  const enabled = !!(live || hasXtermSel || browserSel || recentCopy || assumed);
-  replyBtn.classList.toggle('has-selection', enabled);
+  return (project && project.activeTab) || fallback;
 }
 
-const TAB_ACTIONS = {
-  dev: [
-    { id: 'init-build', icon: 'zap', label: 'Init Build', title: 'Send build prompt to anchor the build agent', fn: initBuild },
-    { id: 'loop-build-review', icon: 'refresh', label: 'Loop with Review', title: 'Auto-loop Build ↔ Review via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'dev') },
-    { id: 'ship-mr', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId, 'dev') },
-    { id: 'sync-main', icon: 'refresh', label: 'Sync Main', title: 'Pull origin/main, merge, resolve conflicts, push', fn: syncMain },
-    { id: 'mr-desc', icon: 'fileText', label: 'MR Description', title: 'Generate a crisp MR description from current branch diff', fn: giveMrDescription },
-  ],
-  review: [
-    { id: 'init-review', icon: 'zap', label: 'Init Review', title: 'Send review prompt to anchor the reviewer', fn: reviewNow },
-    { id: 'super-review', icon: 'shield', label: 'Super Review', title: 'Run pre-merge gate on top of the standard review', fn: superReviewNow },
-    { id: 'loop-design', icon: 'refresh', label: 'Loop with Design', title: 'Auto-loop Review ↔ Design via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'design') },
-    { id: 'loop-build', icon: 'refresh', label: 'Loop with Build', title: 'Auto-loop Review ↔ Build via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'dev') },
-  ],
-  test: [
-    { id: 'init-test', icon: 'zap', label: 'Init Test', title: 'Anchor the test agent with the build & deploy workflow', fn: initTest },
-    { id: 'deploy', icon: 'rocket', label: 'Deploy Changes', title: 'Build current changes and deploy to the VM', fn: deployChanges },
-    { id: 'pull-main', icon: 'download', label: 'Pull Main', title: 'Checkout main and pull the latest code', fn: pullMain },
-    { id: 'clear-branches', icon: 'trash', label: 'Clear Branches', title: 'Checkout main and delete all other local branches', fn: clearBranches },
-  ],
-  design: [
-    { id: 'init-design', icon: 'zap', label: 'Init Design', title: 'Send design prompt to anchor the design agent', fn: initDesign },
-    { id: 'load-ticket', icon: 'fileText', label: 'Load Ticket / Spec', title: 'Fetch a Jira, Confluence, or Bugzilla link and map requirements against the repo', fn: loadTicket },
-    { id: 'loop-design-review', icon: 'refresh', label: 'Loop with Review', title: 'Auto-loop Design ↔ Review via ~/.vibe-ide/bus/ until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'design') },
-    { id: 'ship-mr-design', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId, 'design') },
-  ],
-};
-
-const SEND_BUTTONS = {
-  dev: { label: 'Send to Review', title: "Select Build's reply and Cmd+C, then click to send to Review", fn: sendSelectionToReview },
-  review: { label: 'Send to Build', title: 'Select review text and Cmd+C, then click to send to Build', fn: sendSelectionToBuild },
-};
+const ACTION_GROUPS = [
+  {
+    id: 'design',
+    role: 'design',
+    label: 'Design',
+    items: [
+      { id: 'init-design', icon: 'zap', label: 'Init Design', title: 'Send design prompt to current tab', fn: (slotId) => initDesign(slotId) },
+      { id: 'review-design', icon: 'shield', label: 'Review Design', title: 'Architect-level review of a PDR / Confluence design doc (asks for link if not shared)', fn: (slotId) => reviewDesign(slotId) },
+      { id: 'load-ticket', icon: 'fileText', label: 'Load Ticket / Spec', title: 'Fetch a Jira, Confluence, or Bugzilla link and map requirements against the repo', fn: (slotId) => loadTicket(slotId) },
+      { id: 'ship-mr-design', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId) },
+    ],
+  },
+  {
+    id: 'dev',
+    role: 'dev',
+    label: 'Build',
+    items: [
+      { id: 'init-build', icon: 'zap', label: 'Init Build', title: 'Send build prompt to current tab', fn: (slotId) => initBuild(slotId) },
+      { id: 'ship-mr', icon: 'rocket', label: 'Ship to MR', title: 'Sync main, verify tests, commit, push, and create/update the GitLab MR', fn: (slotId) => shipToMr(slotId) },
+      { id: 'sync-main', icon: 'refresh', label: 'Sync Main', title: 'Pull origin/main, merge, resolve conflicts, push', fn: (slotId) => syncMain(slotId) },
+      { id: 'mr-desc', icon: 'fileText', label: 'MR Description', title: 'Generate a crisp MR description from current branch diff', fn: (slotId) => giveMrDescription(slotId) },
+    ],
+  },
+  {
+    id: 'review',
+    role: 'review',
+    label: 'Review',
+    items: [
+      { id: 'init-review', icon: 'zap', label: 'Init Review', title: 'Send review prompt to current tab', fn: (slotId) => reviewNow(slotId) },
+      { id: 'super-review', icon: 'shield', label: 'Super Review', title: 'Run pre-merge gate on top of the standard review', fn: (slotId) => superReviewNow(slotId) },
+    ],
+  },
+  {
+    id: 'test',
+    role: 'test',
+    label: 'Test',
+    items: [
+      { id: 'init-test', icon: 'zap', label: 'Init Test', title: 'Anchor current tab with the build & deploy workflow', fn: (slotId) => initTest(slotId) },
+      { id: 'deploy', icon: 'rocket', label: 'Deploy Changes', title: 'Build current changes and deploy to the VM', fn: (slotId) => deployChanges(slotId) },
+      { id: 'pull-main', icon: 'download', label: 'Pull Main', title: 'Checkout main and pull the latest code', fn: (slotId) => pullMain(slotId) },
+      { id: 'clear-branches', icon: 'trash', label: 'Clear Branches', title: 'Checkout main and delete all other local branches', fn: (slotId) => clearBranches(slotId) },
+    ],
+  },
+  {
+    id: 'loop',
+    role: 'loop',
+    label: 'Loop',
+    dividerBefore: true,
+    items: [
+      { id: 'loop-discuss', section: 'Read-only (no edits)', icon: 'send', label: 'Compare & Agree…', title: 'Pick 2+ tabs to compare reviews or designs and agree on one result (no code edits)', fn: (slotId) => openDiscussModal(slotId) },
+      { id: 'loop-design-build', section: 'Build & fix code', icon: 'refresh', label: 'Design → Build', title: 'Design guides & reviews, Build writes/fixes code and runs tests until converged', fn: (slotId) => startReviewLoop(slotId, 'dev', 'design') },
+      { id: 'loop-design-review', icon: 'refresh', label: 'Design ↔ Review', title: 'Review critiques, Design fixes until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'design', 'review') },
+      { id: 'loop-build-review', icon: 'refresh', label: 'Build ↔ Review', title: 'Review critiques, Build fixes until converged (max 10 rounds)', fn: (slotId) => startReviewLoop(slotId, 'dev', 'review') },
+    ],
+  },
+];
 
 function renderActions(cell, project) {
   const actions = cell.querySelector('.cell-actions');
   if (!actions) return;
   const slotId = cell.dataset.id;
   const role = project.activeTab;
-  const tabActions = TAB_ACTIONS[role] || [];
-  const sendBtn = SEND_BUTTONS[role];
 
   let html = '';
   const loop = activeLoops.get(slotId);
-  if (loop && !loop.stopped) {
-    const activeRoleLabel = loop.turn === 'review' ? 'Review' : (ROLE_LABELS[loop.workerRole] || loop.workerRole);
+  const loopActive = !!(loop && !loop.stopped);
+  if (loopActive) {
+    let pillText;
+    let activeRoleLabel;
+    if (loop.kind === 'discuss') {
+      const curRole = loop.participants[loop.turnIdx];
+      activeRoleLabel = ROLE_LABELS[curRole] || curRole;
+      pillText = `Discuss ${loop.step}/${loop.maxSteps} · ${activeRoleLabel}`;
+    } else {
+      activeRoleLabel = loop.turn === 'review'
+        ? (loop.reviewerLabel || 'Review')
+        : (loop.workerLabel || ROLE_LABELS[loop.workerRole] || loop.workerRole);
+      pillText = `Loop ${loop.round}/${loop.maxRounds} · ${activeRoleLabel}`;
+    }
     html += `
       <div class="loop-pill" title="Session folder: ${escapeHtml(loop.dir)}">
         <span class="loop-dot"></span>
-        <span>Loop ${loop.round}/${loop.maxRounds} · ${activeRoleLabel}</span>
+        <span>${pillText}</span>
         <button class="loop-nudge" title="Re-send current turn prompt to ${activeRoleLabel}">↻</button>
         <button class="loop-stop" title="Stop this cell's loop">Stop</button>
       </div>
     `;
   }
-  if (tabActions.length > 0) {
-    html += `
-      <div class="actions-dropdown">
-        <button class="action-btn act-toggle" title="Show actions">${ICONS.zap}<span>Actions</span>${ICONS.chevronDown}</button>
-        <div class="actions-menu">
-          ${tabActions.map((a) => `<button class="menu-item" data-action="${a.id}" title="${escapeHtml(a.title)}">${ICONS[a.icon] || ''}<span>${a.label}</span></button>`).join('')}
+
+  const allItems = new Map();
+  const groupsHtml = ACTION_GROUPS.map((g) => {
+    const items = g.items.slice();
+    if (g.id === 'loop' && loopActive) {
+      items.push({
+        id: 'loop-stop-menu',
+        icon: 'x',
+        label: 'Stop Loop',
+        title: "Stop this cell's active loop",
+        danger: true,
+        fn: (sid) => stopReviewLoop(sid, 'Loop stopped'),
+      });
+    }
+    items.forEach((it) => allItems.set(it.id, it));
+    const isCurrent = g.role === role;
+    return `
+      ${g.dividerBefore ? '<div class="menu-divider"></div>' : ''}
+      <div class="menu-group${isCurrent ? ' current-role' : ''}" data-group="${g.id}">
+        <button class="menu-group-trigger" type="button">
+          <span class="group-dot"></span>
+          <span class="group-label">${g.label}</span>
+          ${ICONS.chevronRight}
+        </button>
+        <div class="actions-submenu">
+          ${items.map((a) => `${a.section ? `<div class="menu-section-label">${a.section}</div>` : ''}<button class="menu-item${a.danger ? ' danger' : ''}" data-action="${a.id}" title="${escapeHtml(a.title)}">${ICONS[a.icon] || ''}<span>${a.label}</span></button>`).join('')}
         </div>
       </div>
     `;
-  }
-  if (sendBtn) {
-    html += `<button class="action-btn act-reply" title="${escapeHtml(sendBtn.title)}">${ICONS.send}<span>${sendBtn.label}</span></button>`;
-  }
+  }).join('');
+
+  html += `
+    <div class="actions-dropdown">
+      <button class="action-btn act-toggle" title="Show actions">${ICONS.zap}<span>Actions</span>${ICONS.chevronDown}</button>
+      <div class="actions-menu">${groupsHtml}</div>
+    </div>
+  `;
   actions.innerHTML = html;
 
   const toggle = actions.querySelector('.act-toggle');
@@ -774,31 +871,31 @@ function renderActions(cell, project) {
     toggle.addEventListener('click', (e) => {
       e.stopPropagation();
       document.querySelectorAll('.actions-menu.open').forEach((m) => { if (m !== menu) m.classList.remove('open'); });
+      menu.querySelectorAll('.menu-group.open').forEach((g) => g.classList.remove('open'));
       menu.classList.toggle('open');
+    });
+    menu.querySelectorAll('.menu-group-trigger').forEach((trigger) => {
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const group = trigger.closest('.menu-group');
+        const wasOpen = group.classList.contains('open');
+        menu.querySelectorAll('.menu-group.open').forEach((g) => g.classList.remove('open'));
+        if (!wasOpen) group.classList.add('open');
+      });
     });
     menu.querySelectorAll('.menu-item').forEach((item) => {
       item.addEventListener('click', (e) => {
         e.stopPropagation();
         const id = item.dataset.action;
         menu.classList.remove('open');
-        const action = tabActions.find((a) => a.id === id);
+        menu.querySelectorAll('.menu-group.open').forEach((g) => g.classList.remove('open'));
+        const action = allItems.get(id);
         if (action) {
           ensureAudioCtx();
           action.fn(slotId);
         }
       });
     });
-  }
-
-  if (sendBtn) {
-    const replyBtn = actions.querySelector('.act-reply');
-    if (replyBtn) {
-      replyBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        ensureAudioCtx();
-        sendBtn.fn(slotId);
-      });
-    }
   }
 
   const nudgeBtn = actions.querySelector('.loop-nudge');
@@ -815,8 +912,6 @@ function renderActions(cell, project) {
       stopReviewLoop(slotId, 'Loop stopped');
     });
   }
-
-  updateReplyButtonState(slotId);
 }
 
 document.addEventListener('click', (e) => {
@@ -837,86 +932,57 @@ async function withEnvHint(promptText) {
   }
 }
 
-async function reviewNow(slotId) {
+async function reviewNow(slotId, role = activeTabRole(slotId, 'review')) {
   const { reviewPrompt } = await window.api.getPrompts();
-  if (!reviewPrompt || !reviewPrompt.trim()) return flashMessage(slotId, 'No review prompt set (⚙ Prompts)');
-  const reviewKey = ptyKey(slotId, 'review');
+  if (!reviewPrompt || !reviewPrompt.trim()) return flashMessage(slotId, 'No review prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(reviewPrompt);
-  pasteAndSubmit(reviewKey, text, { slotId, label: 'Review (prompt sent)' });
-  flashTab(slotId, 'review');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (review prompt)` });
+  flashTab(slotId, role);
 }
 
-async function superReviewNow(slotId) {
+async function superReviewNow(slotId, role = activeTabRole(slotId, 'review')) {
   const { superReviewPrompt } = await window.api.getPrompts();
-  if (!superReviewPrompt || !superReviewPrompt.trim()) return flashMessage(slotId, 'No super review prompt set (⚙ Prompts)');
-  const reviewKey = ptyKey(slotId, 'review');
+  if (!superReviewPrompt || !superReviewPrompt.trim()) return flashMessage(slotId, 'No super review prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(superReviewPrompt);
-  pasteAndSubmit(reviewKey, text, { slotId, label: 'Review (super review sent)' });
-  flashTab(slotId, 'review');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (super review)` });
+  flashTab(slotId, role);
 }
 
-async function sendSelectionToBuild(slotId) {
-  const reviewKey = ptyKey(slotId, 'review');
-  const t = terms.get(reviewKey);
-  if (!t) return;
-
-  const live = t.term.getSelection() || '';
-  const cached = lastSelections.get(reviewKey) || '';
-  let clip = '';
-  try { clip = await navigator.clipboard.readText() || ''; } catch (_) {}
-  let browserSel = '';
-  try { browserSel = window.getSelection()?.toString() || ''; } catch (_) {}
-
-  const candidates = [live, cached, clip, browserSel].filter((s) => s && s.trim());
-  candidates.sort((a, b) => b.length - a.length);
-  const selection = candidates[0] || '';
-
-  const sources = `live=${live.length}, cached=${cached.length}, clip=${clip.length}, browserSel=${browserSel.length}`;
-  console.log(`[vibe-ide] sendSelectionToBuild sources: ${sources}; chose ${selection.length} chars`);
-
-  if (!selection.trim()) return flashMessage(slotId, 'Select text and press Cmd+C, then retry');
-
-  const message = `The reviewer commented:\n\n${selection}\n\nAddress these comments. If any point is wrong or based on a misreading of the code, push back with concrete details (file/line, actual behavior, reasoning) instead of accepting blindly. Otherwise apply the fixes.`;
-  const buildKey = ptyKey(slotId, 'dev');
-  pasteAndSubmit(buildKey, message, { slotId, label: `Build (${selection.length} chars)` });
-  flashTab(slotId, 'dev');
-  lastSelections.delete(reviewKey);
-  const p = await window.api.setActiveTab(slotId, 'dev');
-  if (p) {
-    state.projects[slotId] = p;
-    const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
-    if (cell) showActiveTab(cell, p);
-  }
-}
-
-async function initBuild(slotId) {
+async function initBuild(slotId, role = activeTabRole(slotId, 'dev')) {
   const { buildPrompt } = await window.api.getPrompts();
-  if (!buildPrompt || !buildPrompt.trim()) return flashMessage(slotId, 'No build prompt set (⚙ Prompts)');
-  const buildKey = ptyKey(slotId, 'dev');
+  if (!buildPrompt || !buildPrompt.trim()) return flashMessage(slotId, 'No build prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(buildPrompt);
-  pasteAndSubmit(buildKey, text, { slotId, label: 'Build (prompt sent)' });
-  flashTab(slotId, 'dev');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (build prompt)` });
+  flashTab(slotId, role);
 }
 
-async function syncMain(slotId) {
+async function syncMain(slotId, role = activeTabRole(slotId, 'dev')) {
   const { syncPrompt } = await window.api.getPrompts();
-  if (!syncPrompt || !syncPrompt.trim()) return flashMessage(slotId, 'No sync prompt set (⚙ Prompts)');
-  const buildKey = ptyKey(slotId, 'dev');
+  if (!syncPrompt || !syncPrompt.trim()) return flashMessage(slotId, 'No sync prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(syncPrompt);
-  pasteAndSubmit(buildKey, text, { slotId, label: 'Build (sync main sent)' });
-  flashTab(slotId, 'dev');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (sync main)` });
+  flashTab(slotId, role);
 }
 
-async function giveMrDescription(slotId) {
+async function giveMrDescription(slotId, role = activeTabRole(slotId, 'dev')) {
   const { mrDescPrompt } = await window.api.getPrompts();
   if (!mrDescPrompt || !mrDescPrompt.trim()) return flashMessage(slotId, 'No MR description prompt set (Prompts)');
-  const buildKey = ptyKey(slotId, 'dev');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(mrDescPrompt);
-  pasteAndSubmit(buildKey, text, { slotId, label: 'Build (MR description)' });
-  flashTab(slotId, 'dev');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (MR description)` });
+  flashTab(slotId, role);
 }
 
-async function shipToMr(slotId, role = 'dev') {
+async function shipToMr(slotId, role = activeTabRole(slotId, 'dev')) {
   const { shipPrompt } = await window.api.getPrompts();
   if (!shipPrompt || !shipPrompt.trim()) return flashMessage(slotId, 'No Ship to MR prompt set (Prompts)');
   const targetKey = ptyKey(slotId, role);
@@ -926,71 +992,41 @@ async function shipToMr(slotId, role = 'dev') {
   flashTab(slotId, role);
 }
 
-async function initTest(slotId) {
+async function initTest(slotId, role = activeTabRole(slotId, 'test')) {
   const { testPrompt } = await window.api.getPrompts();
-  if (!testPrompt || !testPrompt.trim()) return flashMessage(slotId, 'No test prompt set (⚙ Prompts)');
-  const testKey = ptyKey(slotId, 'test');
+  if (!testPrompt || !testPrompt.trim()) return flashMessage(slotId, 'No test prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(testPrompt);
-  pasteAndSubmit(testKey, text, { slotId, label: 'Test (prompt sent)' });
-  flashTab(slotId, 'test');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (test prompt)` });
+  flashTab(slotId, role);
 }
 
-async function deployChanges(slotId) {
+async function deployChanges(slotId, role = activeTabRole(slotId, 'test')) {
   const { deployPrompt } = await window.api.getPrompts();
-  if (!deployPrompt || !deployPrompt.trim()) return flashMessage(slotId, 'No deploy prompt set (⚙ Prompts)');
-  const testKey = ptyKey(slotId, 'test');
+  if (!deployPrompt || !deployPrompt.trim()) return flashMessage(slotId, 'No deploy prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(deployPrompt);
-  pasteAndSubmit(testKey, text, { slotId, label: 'Test (deploy changes)' });
-  flashTab(slotId, 'test');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (deploy changes)` });
+  flashTab(slotId, role);
 }
 
-function pullMain(slotId) {
-  const testKey = ptyKey(slotId, 'test');
-  if (!terms.has(testKey)) return flashMessage(slotId, 'Open the Test terminal first');
-  pasteAndSubmit(testKey, 'git checkout main && git pull', { slotId, label: 'Test (pull main)' });
-  flashTab(slotId, 'test');
+function pullMain(slotId, role = activeTabRole(slotId, 'test')) {
+  const targetKey = ptyKey(slotId, role);
+  if (!terms.has(targetKey)) return flashMessage(slotId, 'Terminal not open yet');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, 'git checkout main && git pull', { slotId, label: `${label} (pull main)` });
+  flashTab(slotId, role);
 }
 
-function clearBranches(slotId) {
-  const testKey = ptyKey(slotId, 'test');
-  if (!terms.has(testKey)) return flashMessage(slotId, 'Open the Test terminal first');
+function clearBranches(slotId, role = activeTabRole(slotId, 'test')) {
+  const targetKey = ptyKey(slotId, role);
+  if (!terms.has(targetKey)) return flashMessage(slotId, 'Terminal not open yet');
+  const label = ROLE_LABELS[role] || role;
   const cmd = "git checkout main && for b in $(git branch --format='%(refname:short)' | grep -vx main); do git branch -D \"$b\"; done";
-  pasteAndSubmit(testKey, cmd, { slotId, label: 'Test (clear branches)' });
-  flashTab(slotId, 'test');
-}
-
-async function sendSelectionToReview(slotId) {
-  const buildKey = ptyKey(slotId, 'dev');
-  const t = terms.get(buildKey);
-  if (!t) return;
-
-  const live = t.term.getSelection() || '';
-  const cached = lastSelections.get(buildKey) || '';
-  let clip = '';
-  try { clip = await navigator.clipboard.readText() || ''; } catch (_) {}
-  let browserSel = '';
-  try { browserSel = window.getSelection()?.toString() || ''; } catch (_) {}
-
-  const candidates = [live, cached, clip, browserSel].filter((s) => s && s.trim());
-  candidates.sort((a, b) => b.length - a.length);
-  const selection = candidates[0] || '';
-
-  const sources = `live=${live.length}, cached=${cached.length}, clip=${clip.length}, browserSel=${browserSel.length}`;
-  console.log(`[vibe-ide] sendSelectionToReview sources: ${sources}; chose ${selection.length} chars`);
-
-  if (!selection.trim()) return flashMessage(slotId, 'Select text and press Cmd+C, then retry');
-
-  const message = `The build agent's reply:\n\n${selection}\n\nWeigh their pushback honestly. If they have a valid point (e.g. you misread the code, the concern doesn't apply, there's existing mitigation), acknowledge it and withdraw or revise the finding. If their reasoning is weak, reiterate the original concern with stronger evidence (file/line, attack scenario, concrete example).`;
-  const reviewKey = ptyKey(slotId, 'review');
-  pasteAndSubmit(reviewKey, message, { slotId, label: `Review (${selection.length} chars)` });
-  flashTab(slotId, 'review');
-  lastSelections.delete(buildKey);
-  const p = await window.api.setActiveTab(slotId, 'review');
-  if (p) {
-    state.projects[slotId] = p;
-    const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
-    if (cell) showActiveTab(cell, p);
-  }
+  pasteAndSubmit(targetKey, cmd, { slotId, label: `${label} (clear branches)` });
+  flashTab(slotId, role);
 }
 
 let voiceState = {
@@ -1265,14 +1301,108 @@ function isReviewConverged(content) {
   return false;
 }
 
+function isDiscussConverged(content) {
+  if (!content) return false;
+  const firstLines = content.split(/\r?\n/).slice(0, 6).join('\n');
+  if (/STATUS\s*:\s*(OPEN|ISSUES)/i.test(firstLines)) return false;
+  if (/STATUS\s*:\s*CONVERGED/i.test(firstLines)) return true;
+  return false;
+}
+
+function buildDiscussOpeningPrompt(mode, outFile, topic) {
+  const topicClause = topic ? ` (focus: ${topic})` : '';
+  if (mode === 'review') {
+    return `Write your verified review findings${topicClause} to \`${outFile}\` (read-only: do NOT modify repo code). Use a clean numbered list (strictly one issue per point, \`file:line\`, plain natural architect English, no tables). Start the file with \`STATUS: OPEN\`.`;
+  }
+  if (mode === 'design') {
+    return `Write your proposed architecture/design position${topicClause} to \`${outFile}\` (read-only: do NOT modify repo code). Use short clear headings and plain bullets (no tables) covering key decisions, security, scale, failure modes, and upgrade compatibility. Start the file with \`STATUS: OPEN\`.`;
+  }
+  return `Write your verified position and recommendations${topicClause} to \`${outFile}\` (read-only: do NOT modify repo code). Use crisp numbered points in plain English (no tables). Start the file with \`STATUS: OPEN\`.`;
+}
+
+function buildDiscussTurnPrompt(mode, prevFile, nextFile, topic) {
+  const topicClause = topic ? ` (focus: ${topic})` : '';
+  const printRule = ` Whenever you write \`STATUS: CONVERGED\`, you MUST also print the full verbatim contents of \`${nextFile}\` (every numbered item — do NOT just summarize) directly in your terminal reply so I can review it immediately.`;
+  if (mode === 'review') {
+    return `Read \`${prevFile}\` and verify every point against the actual repo code${topicClause} (read-only: do NOT modify repo code). Drop false positives with \`file:line\` proof, merge duplicates, add any real high-signal issues missed, and mark anything still disputed after 2 rounds as \`NEEDS HUMAN CALL\`. Write the updated single agreed list to \`${nextFile}\` (one issue per numbered point, plain natural architect English, no tables): start with \`STATUS: CONVERGED\` ONLY if you fully agree with zero substantive changes, otherwise start with \`STATUS: OPEN\`.${printRule}`;
+  }
+  if (mode === 'design') {
+    return `Read \`${prevFile}\` and cross-check it against the repo and your own design view${topicClause} (read-only: do NOT modify repo code). Challenge weak spots (security, scale, failure modes, upgrade compat, repo consistency) with concrete reasoning, keep the strongest parts of both views, and mark any deadlock after 2 rounds as \`NEEDS HUMAN CALL\`. Write the updated single agreed design to \`${nextFile}\` (plain bullets, no tables): start with \`STATUS: CONVERGED\` ONLY if you fully agree with zero substantive changes, otherwise start with \`STATUS: OPEN\`.${printRule}`;
+  }
+  return `Read \`${prevFile}\` and verify each point against the repo${topicClause} (read-only: do NOT modify repo code). Drop weak or wrong points with proof, refine or add anything critical, and mark any deadlock after 2 rounds as \`NEEDS HUMAN CALL\`. Write the updated single agreed document to \`${nextFile}\` (no tables): start with \`STATUS: CONVERGED\` ONLY if you fully agree with zero substantive changes, otherwise start with \`STATUS: OPEN\`.${printRule}`;
+}
+
+async function startDiscussLoop(slotId, participants, mode = 'review', topic = '') {
+  const project = state.projects[slotId];
+  if (!project) return;
+  if (activeLoops.has(slotId)) {
+    return flashMessage(slotId, 'A loop is already running in this cell');
+  }
+  const openParticipants = participants.filter((r) => terms.has(ptyKey(slotId, r)));
+  if (openParticipants.length < 2) {
+    return flashMessage(slotId, 'Open at least 2 participating tabs first');
+  }
+  // Start with the currently active tab if it's in the participant list
+  const ordered = openParticipants.slice();
+  const activeIdx = ordered.indexOf(project.activeTab);
+  if (activeIdx > 0) {
+    ordered.splice(activeIdx, 1);
+    ordered.unshift(project.activeTab);
+  }
+
+  const sess = await window.api.createBusSession(slotId, project.slug || project.name, project.folder);
+  if (!sess || !sess.ok || !sess.dir) {
+    return flashMessage(slotId, 'Failed to create discuss session folder');
+  }
+
+  const firstRole = ordered[0];
+  const firstLabel = ROLE_LABELS[firstRole] || firstRole;
+  const maxSteps = Math.max(LOOP_MAX_ROUNDS, ordered.length * 4);
+  const loop = {
+    kind: 'discuss',
+    slotId,
+    participants: ordered,
+    mode,
+    topic,
+    turnIdx: 0,
+    step: 1,
+    maxSteps,
+    consecutiveConverged: 0,
+    dir: sess.dir,
+    expectedFile: `01-${firstRole}.md`,
+    lastMtimeMs: 0,
+    stableSince: 0,
+    checking: false,
+    stopped: false,
+    pollTimer: null,
+  };
+  activeLoops.set(slotId, loop);
+  refreshLoopUI(slotId);
+
+  const firstKey = ptyKey(slotId, firstRole);
+  const firstFile = `${loop.dir}/${loop.expectedFile}`;
+  const openingMsg = buildDiscussOpeningPrompt(mode, firstFile, topic);
+  loop.lastTargetKey = firstKey;
+  loop.lastPrompt = openingMsg;
+  pasteAndSubmit(firstKey, openingMsg, { slotId, label: `Discuss 1/${maxSteps} → ${firstLabel}`, focus: false, plain: true });
+  flashTab(slotId, firstRole);
+
+  loop.pollTimer = setInterval(() => pollReviewLoop(slotId), LOOP_POLL_MS);
+}
+
 function nudgeReviewLoop(slotId) {
   const loop = activeLoops.get(slotId);
   if (!loop || loop.stopped || !loop.lastTargetKey || !loop.lastPrompt) return;
-  const targetRole = loop.turn === 'review' ? 'review' : loop.workerRole;
-  const roleLabel = loop.turn === 'review' ? 'Review' : loop.workerLabel;
+  const targetRole = loop.kind === 'discuss'
+    ? loop.participants[loop.turnIdx]
+    : (loop.turn === 'review' ? loop.reviewerRole : loop.workerRole);
+  const roleLabel = ROLE_LABELS[targetRole] || targetRole;
+  const progress = loop.kind === 'discuss'
+    ? `Discuss ${loop.step}/${loop.maxSteps}`
+    : `Loop ${loop.round}/${loop.maxRounds}`;
   pasteAndSubmit(loop.lastTargetKey, loop.lastPrompt, {
     slotId,
-    label: `Re-sent Loop ${loop.round}/${loop.maxRounds} → ${roleLabel}`,
+    label: `Re-sent ${progress} → ${roleLabel}`,
     focus: false,
     plain: true,
   });
@@ -1301,13 +1431,13 @@ function stopReviewLoop(slotId, message, { chime = false } = {}) {
   }
 }
 
-async function startReviewLoop(slotId, workerRole) {
+async function startReviewLoop(slotId, workerRole, reviewerRole = 'review') {
   const project = state.projects[slotId];
   if (!project) return;
   if (activeLoops.has(slotId)) {
     return flashMessage(slotId, 'A loop is already running in this cell');
   }
-  const reviewKey = ptyKey(slotId, 'review');
+  const reviewKey = ptyKey(slotId, reviewerRole);
   const workerKey = ptyKey(slotId, workerRole);
   if (!terms.has(reviewKey) || !terms.has(workerKey)) {
     return flashMessage(slotId, 'Open both tabs in this cell first');
@@ -1318,16 +1448,19 @@ async function startReviewLoop(slotId, workerRole) {
     return flashMessage(slotId, 'Failed to create loop session folder');
   }
 
+  const reviewerLabel = ROLE_LABELS[reviewerRole] || reviewerRole;
   const loop = {
     slotId,
     workerRole,
     workerLabel: ROLE_LABELS[workerRole] || workerRole,
+    reviewerRole,
+    reviewerLabel,
     maxRounds: LOOP_MAX_ROUNDS,
     round: 1,
     step: 1,
     turn: 'review',
     dir: sess.dir,
-    expectedFile: '01-review.md',
+    expectedFile: `01-${reviewerRole}.md`,
     lastMtimeMs: 0,
     stableSince: 0,
     checking: false,
@@ -1338,11 +1471,13 @@ async function startReviewLoop(slotId, workerRole) {
   refreshLoopUI(slotId);
 
   const firstFile = `${loop.dir}/${loop.expectedFile}`;
-  const reviewMsg = `Write your verified code review findings for the current branch/MR to \`${firstFile}\` (use your file-write tool; do not modify repo code). Start the file with \`STATUS: CONVERGED\` if there are no valid issues left, or \`STATUS: ISSUES\` followed by only your verified, proven issues (file:line, issue, proof, fix). Keep it crisp and never use tables.`;
+  const reviewMsg = reviewerRole === 'design'
+    ? `Check the current branch/diff against our agreed design and write your review/guidance to \`${firstFile}\` (use your file-write tool; do not modify repo code). Start with \`STATUS: CONVERGED\` if the implementation is complete with no valid issues left, or \`STATUS: ISSUES\` followed by what Build needs to implement or fix (file:line, issue, proof, fix). Keep it crisp and never use tables.`
+    : `Write your verified review findings for the current branch/MR to \`${firstFile}\` (use your file-write tool; do not modify repo code). Start the file with \`STATUS: CONVERGED\` if there are no valid issues left, or \`STATUS: ISSUES\` followed by only your verified, proven issues (file:line, issue, proof, fix). Keep it crisp and never use tables.`;
   loop.lastTargetKey = reviewKey;
   loop.lastPrompt = reviewMsg;
-  pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop 1/${loop.maxRounds} → Review`, focus: false, plain: true });
-  flashTab(slotId, 'review');
+  pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop 1/${loop.maxRounds} → ${reviewerLabel}`, focus: false, plain: true });
+  flashTab(slotId, reviewerRole);
 
   loop.pollTimer = setInterval(() => pollReviewLoop(slotId), LOOP_POLL_MS);
 }
@@ -1368,6 +1503,40 @@ async function pollReviewLoop(slotId) {
     const prevFilePath = `${loop.dir}/${loop.expectedFile}`;
     loop.lastMtimeMs = 0;
     loop.stableSince = 0;
+
+    if (loop.kind === 'discuss') {
+      if (loop.step >= 2) {
+        if (isDiscussConverged(res.content)) {
+          loop.consecutiveConverged += 1;
+        } else {
+          loop.consecutiveConverged = 0;
+        }
+        if (loop.consecutiveConverged >= loop.participants.length - 1) {
+          stopReviewLoop(slotId, `Converged in ${loop.step} turns → ${loop.expectedFile}`, { chime: true });
+          return;
+        }
+      }
+      if (loop.step >= loop.maxSteps) {
+        stopReviewLoop(slotId, `Discuss reached max ${loop.maxSteps} turns → ${loop.expectedFile}`, { chime: true });
+        return;
+      }
+
+      loop.step += 1;
+      loop.turnIdx = (loop.turnIdx + 1) % loop.participants.length;
+      const nextRole = loop.participants[loop.turnIdx];
+      const nextLabel = ROLE_LABELS[nextRole] || nextRole;
+      loop.expectedFile = `${pad2(loop.step)}-${nextRole}.md`;
+      const nextFilePath = `${loop.dir}/${loop.expectedFile}`;
+      refreshLoopUI(slotId);
+
+      const nextKey = ptyKey(slotId, nextRole);
+      const nextMsg = buildDiscussTurnPrompt(loop.mode, prevFilePath, nextFilePath, loop.topic);
+      loop.lastTargetKey = nextKey;
+      loop.lastPrompt = nextMsg;
+      pasteAndSubmit(nextKey, nextMsg, { slotId, label: `Discuss ${loop.step}/${loop.maxSteps} → ${nextLabel}`, focus: false, plain: true });
+      flashTab(slotId, nextRole);
+      return;
+    }
 
     if (loop.turn === 'review') {
       if (isReviewConverged(res.content)) {
@@ -1395,16 +1564,16 @@ async function pollReviewLoop(slotId) {
       loop.round += 1;
       loop.step += 1;
       loop.turn = 'review';
-      loop.expectedFile = `${pad2(loop.step)}-review.md`;
+      loop.expectedFile = `${pad2(loop.step)}-${loop.reviewerRole}.md`;
       const nextFilePath = `${loop.dir}/${loop.expectedFile}`;
       refreshLoopUI(slotId);
 
-      const reviewKey = ptyKey(slotId, 'review');
+      const reviewKey = ptyKey(slotId, loop.reviewerRole);
       const reviewMsg = `Read \`${prevFilePath}\` and inspect the updated code/diff. Verify every fix and weigh any pushback honestly (withdraw findings if their proof holds). Write your updated verdict to \`${nextFilePath}\`: start with \`STATUS: CONVERGED\` if all valid issues are resolved, or \`STATUS: ISSUES\` followed by only the remaining verified issues.`;
       loop.lastTargetKey = reviewKey;
       loop.lastPrompt = reviewMsg;
-      pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop ${loop.round}/${loop.maxRounds} → Review`, focus: false, plain: true });
-      flashTab(slotId, 'review');
+      pasteAndSubmit(reviewKey, reviewMsg, { slotId, label: `Loop ${loop.round}/${loop.maxRounds} → ${loop.reviewerLabel}`, focus: false, plain: true });
+      flashTab(slotId, loop.reviewerRole);
     }
   } finally {
     if (loop) loop.checking = false;
@@ -1507,22 +1676,34 @@ function refit() {
   }
 }
 
-async function initDesign(slotId) {
+async function initDesign(slotId, role = activeTabRole(slotId, 'design')) {
   const { designPrompt } = await window.api.getPrompts();
   if (!designPrompt || !designPrompt.trim()) return flashMessage(slotId, 'No design prompt set (Prompts)');
-  const designKey = ptyKey(slotId, 'design');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(designPrompt);
-  pasteAndSubmit(designKey, text, { slotId, label: 'Design (prompt sent)' });
-  flashTab(slotId, 'design');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (design prompt)` });
+  flashTab(slotId, role);
 }
 
-async function loadTicket(slotId) {
+async function reviewDesign(slotId, role = activeTabRole(slotId, 'design')) {
+  const { designReviewPrompt } = await window.api.getPrompts();
+  if (!designReviewPrompt || !designReviewPrompt.trim()) return flashMessage(slotId, 'No design review prompt set (Prompts)');
+  const targetKey = ptyKey(slotId, role);
+  const text = await withEnvHint(designReviewPrompt);
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (review design)` });
+  flashTab(slotId, role);
+}
+
+async function loadTicket(slotId, role = activeTabRole(slotId, 'design')) {
   const { ticketPrompt } = await window.api.getPrompts();
   if (!ticketPrompt || !ticketPrompt.trim()) return flashMessage(slotId, 'No ticket/spec prompt set (Prompts)');
-  const designKey = ptyKey(slotId, 'design');
+  const targetKey = ptyKey(slotId, role);
   const text = await withEnvHint(ticketPrompt);
-  pasteAndSubmit(designKey, text, { slotId, label: 'Design (ticket/spec)' });
-  flashTab(slotId, 'design');
+  const label = ROLE_LABELS[role] || role;
+  pasteAndSubmit(targetKey, text, { slotId, label: `${label} (ticket/spec)` });
+  flashTab(slotId, role);
 }
 
 function ptyKeyFromTermEntry(term, fit, pane) {
@@ -1667,10 +1848,19 @@ addBtn.addEventListener('click', async () => {
   }
 });
 
+const ptyRecentText = new Map(); // ptyKey -> recent ANSI-stripped output (fallback when occluded)
+const ANSI_STRIP_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
 window.api.onData(({ id, data }) => {
   const t = terms.get(id);
   if (t) t.term.write(data);
 
+  const plain = typeof data === 'string' ? data.replace(ANSI_STRIP_RE, '') : '';
+  if (plain) {
+    const prev = ptyRecentText.get(id) || '';
+    const next = (prev + plain).slice(-1800);
+    ptyRecentText.set(id, next);
+  }
 
   const act = ptyActivity.get(id) || { lastDataAt: 0, hadBurst: false };
   act.lastDataAt = Date.now();
@@ -1760,12 +1950,222 @@ function playDing(volume) {
   }
 }
 
+const PERM_IDLE_MS = 1500;
+const AUTO_APPROVE_COOLDOWN_MS = 2500;
+const permAlerted = new Map(); // ptyKey -> sig
+const permDismissedSig = new Map(); // ptyKey -> sig (prevents re-firing on already-handled prompt still in tail)
+const autoApproveEnabled = new Set(); // slotId -> in-memory only (always OFF on app restart)
+const autoApproveLastAt = new Map(); // ptyKey -> timestamp
+
+function toggleAutoApprove(slotId, btn) {
+  if (autoApproveEnabled.has(slotId)) {
+    autoApproveEnabled.delete(slotId);
+    btn.classList.remove('on');
+    flashMessage(slotId, 'Auto-approve OFF', 1500);
+  } else {
+    autoApproveEnabled.add(slotId);
+    btn.classList.add('on');
+    let approvedNow = false;
+    const now = Date.now();
+    for (const role of ROLES) {
+      const key = ptyKey(slotId, role);
+      const t = terms.get(key);
+      if (!t) continue;
+      const perm = detectPermissionPrompt(t.term, key);
+      if (perm.matched && !perm.destructive) {
+        autoApproveLastAt.set(key, now);
+        permDismissedSig.set(key, perm.sig);
+        const act = ptyActivity.get(key);
+        if (act) act.hadBurst = false;
+        window.api.write(key, '\r');
+        clearPermAlert(slotId, role);
+        approvedNow = true;
+      }
+    }
+    flashMessage(
+      slotId,
+      approvedNow ? 'Auto-approve ON · approved waiting prompt' : 'Auto-approve ON (destructive cmds still blocked)',
+      2200
+    );
+  }
+}
+
+const PERM_PROMPT_PATTERNS = [
+  /\brequesting permission\b/i,
+  /\ballow sandbox bypass\b/i,
+  /\bconfirm the command is safe\b/i,
+  /\bdo you want to (proceed|run|allow|execute|create|edit|make this edit|overwrite|delete|read|write|fetch|use)\b/i,
+  /\bwould you like to (run|proceed|apply|execute|allow)\b/i,
+  /\ballow (once|for this session|always|this (action|command|tool|edit|read|write)|all (edits|commands|tools)|outside workspace)\b/i,
+  /\bpermission (required|needed)\b/i,
+  /\breason:\s*outside workspace\b/i,
+  /\bapprove (and run|this|command|action|tool)\b/i,
+  /\byes,\s*(run|allow|proceed|approve|execute|edit|write|read|create|continue|and don'?t ask again)\b/i,
+  /^\s*[>›❯]\s*1\.\s*yes\b/im,
+  /\bpress enter to confirm\b/i,
+  /\btell claude what to do\b/i,
+  /\brequires? (your )?(approval|confirmation|permission)\b/i,
+  /\bconfirm (command|action|execution)\b/i,
+];
+
+const DESTRUCTIVE_PROMPT_PATTERNS = [
+  /\brm\s+-[a-z]*r[a-z]*f\b(?!\s+\/tmp\/[^\s;&|]+)/i,
+  /\brm\s+-[a-z]*f[a-z]*r\b(?!\s+\/tmp\/[^\s;&|]+)/i,
+  /\bgit\s+push\b[^\n]*(\s-f\b|--force\b|--force-with-lease\b)/i,
+  /\bgit\s+reset\s+--hard\b/i,
+  /\bkubectl\s+delete\b/i,
+  /\bdrop\s+(table|database|schema)\b/i,
+  /\btruncate\s+table\b/i,
+  /\bsudo\b/i,
+  /\bmkfs\b|\bdd\s+if=/i,
+];
+
+function getTerminalTail(term, maxLogicalLines = 22) {
+  try {
+    const buf = term && term.buffer && term.buffer.active;
+    if (!buf || !buf.length) return '';
+    // Reconstruct logical lines from the bottom up (joining soft-wrapped rows)
+    // so shrunk 1fr cells (narrow cols) never truncate permission prompts.
+    const logical = [];
+    let current = '';
+    const maxScanRows = Math.min(buf.length, maxLogicalLines * 6);
+    for (let r = buf.length - 1; r >= buf.length - maxScanRows && logical.length < maxLogicalLines; r--) {
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      current = text + current;
+      if (!line.isWrapped) {
+        logical.unshift(current);
+        current = '';
+      }
+    }
+    if (current && logical.length < maxLogicalLines) logical.unshift(current);
+    return logical.join('\n');
+  } catch (_) {
+    return '';
+  }
+}
+
+function detectPermissionPrompt(term, key) {
+  const tail = getTerminalTail(term, 20);
+  const recent = key ? (ptyRecentText.get(key) || '') : '';
+  const combined = tail.trim() ? tail : recent;
+  if (!combined.trim()) return { matched: false, destructive: false, sig: '' };
+  const extractMatches = (text) => {
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (PERM_PROMPT_PATTERNS.some((re) => re.test(trimmed))) out.push(trimmed);
+    }
+    return out;
+  };
+  let matchedLines = extractMatches(tail);
+  let sourceText = tail;
+  if (matchedLines.length === 0 && recent) {
+    matchedLines = extractMatches(recent.slice(-900));
+    sourceText = recent.slice(-900);
+  }
+  if (matchedLines.length === 0) return { matched: false, destructive: false, sig: '' };
+  const destructive = DESTRUCTIVE_PROMPT_PATTERNS.some((re) => re.test(sourceText));
+  return { matched: true, destructive, sig: matchedLines.join('|') };
+}
+
+function clearPermAlert(slotId, role) {
+  const key = ptyKey(slotId, role);
+  const t = terms.get(key);
+  if (t) {
+    const cur = detectPermissionPrompt(t.term, key);
+    if (cur.matched && cur.sig) permDismissedSig.set(key, cur.sig);
+  }
+  ptyRecentText.delete(key);
+  permAlerted.delete(key);
+  const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
+  if (!cell) return;
+  const tab = cell.querySelector(`.tab[data-role="${role}"]`);
+  if (tab) tab.classList.remove('perm-waiting');
+  if (!cell.querySelector('.tab.perm-waiting')) {
+    cell.classList.remove('perm-firing');
+  }
+}
+
 setInterval(() => {
-  if (notifyEnabled.size === 0) return;
   const now = Date.now();
-  for (const slotId of notifyEnabled) {
+  for (const slotId of state.slots) {
     const project = state.projects[slotId];
     if (!project) continue;
+
+    // 1. Fast check for manual permission prompts (fires after 1.5s pause)
+    let firedPerm = false;
+    for (const role of ROLES) {
+      const key = ptyKey(slotId, role);
+      const t = terms.get(key);
+      if (!t) continue;
+      const perm = detectPermissionPrompt(t.term, key);
+      if (!perm.matched) {
+        // Prompt is gone — clear any stale dismissed/alerted state and visual glow
+        permDismissedSig.delete(key);
+        if (permAlerted.has(key)) clearPermAlert(slotId, role);
+        continue;
+      }
+      if (permDismissedSig.get(key) === perm.sig) continue;
+
+      const act = ptyActivity.get(key);
+      if (!act || !act.hadBurst) continue;
+      if (now - act.lastDataAt < PERM_IDLE_MS) continue;
+
+      if (autoApproveEnabled.has(slotId) && !perm.destructive) {
+        const lastAuto = autoApproveLastAt.get(key) || 0;
+        if (now - lastAuto >= AUTO_APPROVE_COOLDOWN_MS) {
+          autoApproveLastAt.set(key, now);
+          permDismissedSig.set(key, perm.sig);
+          act.hadBurst = false;
+          window.api.write(key, '\r');
+          clearPermAlert(slotId, role);
+          flashMessage(slotId, `Auto-approved (${ROLE_LABELS[role] || role})`, 1400);
+        }
+        firedPerm = true;
+        break;
+      }
+
+      if (!notifyEnabled.has(slotId)) continue;
+      if (permAlerted.get(key) === perm.sig) continue;
+      permAlerted.set(key, perm.sig);
+      act.hadBurst = false;
+      notifyCooldown.set(slotId, now);
+      firedPerm = true;
+      playDing();
+      const cell = gridEl.querySelector(`.cell[data-id="${slotId}"]`);
+      const btn = cell && cell.querySelector('.notify-btn');
+      if (btn) {
+        btn.classList.add('firing');
+        setTimeout(() => btn.classList.remove('firing'), 1300);
+      }
+      if (cell) {
+        cell.classList.add('perm-firing');
+        const tab = cell.querySelector(`.tab[data-role="${role}"]`);
+        if (tab) tab.classList.add('perm-waiting');
+        const onDismissPerm = () => {
+          clearPermAlert(slotId, role);
+          cell.removeEventListener('mousedown', onDismissPerm);
+        };
+        cell.addEventListener('mousedown', onDismissPerm);
+      }
+      if (!document.hasFocus() && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          const n = new Notification(perm.destructive ? 'Destructive action blocked' : 'Permission needed', {
+            body: `${project.name} · ${ROLE_LABELS[role] || role}`,
+            silent: true,
+          });
+          n.onclick = () => window.focus();
+        } catch (_) {}
+      }
+      break;
+    }
+    if (firedPerm) continue;
+
+    // 2. Normal idle/done notification
+    if (!notifyEnabled.has(slotId)) continue;
     if (!notifyArmed.has(slotId)) continue;
     const lastFire = notifyCooldown.get(slotId) || 0;
     if (now - lastFire < NOTIFY_COOLDOWN_MS) continue;

@@ -180,8 +180,8 @@
 
     ::-webkit-scrollbar,
     .xterm-viewport::-webkit-scrollbar {
-      width: 10px;
-      height: 10px;
+      width: 14px;
+      height: 14px;
     }
     ::-webkit-scrollbar-track,
     .xterm-viewport::-webkit-scrollbar-track {
@@ -189,14 +189,21 @@
     }
     ::-webkit-scrollbar-thumb,
     .xterm-viewport::-webkit-scrollbar-thumb {
-      background: rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.28);
       border-radius: 999px;
       border: 2px solid transparent;
       background-clip: padding-box;
+      min-height: 40px;
     }
     ::-webkit-scrollbar-thumb:hover,
     .xterm-viewport::-webkit-scrollbar-thumb:hover {
-      background: rgba(255, 255, 255, 0.42);
+      background: rgba(255, 255, 255, 0.5);
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:active,
+    .xterm-viewport::-webkit-scrollbar-thumb:active {
+      background: rgba(255, 255, 255, 0.68);
       border: 2px solid transparent;
       background-clip: padding-box;
     }
@@ -208,6 +215,20 @@
     @keyframes cell-notify-pulse {
       0%, 100% { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.4), 0 0 18px rgba(245, 158, 11, 0.28); }
       50%      { box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.65), 0 0 28px rgba(245, 158, 11, 0.5); }
+    }
+    .cell.perm-firing {
+      border-color: #f87171 !important;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45), 0 0 22px rgba(239, 68, 68, 0.35);
+      animation: cell-perm-pulse 1s ease-in-out infinite;
+    }
+    @keyframes cell-perm-pulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45), 0 0 18px rgba(239, 68, 68, 0.3); }
+      50%      { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.72), 0 0 28px rgba(239, 68, 68, 0.55); }
+    }
+    .tab.perm-waiting {
+      color: #fca5a5 !important;
+      border-color: rgba(248, 113, 113, 0.65) !important;
+      background: rgba(239, 68, 68, 0.22) !important;
     }
 
     .cell-header {
@@ -259,7 +280,7 @@
 
     .voice-btn {
       position: absolute;
-      right: 14px;
+      right: 20px;
       bottom: 37px;
       width: 28px;
       height: 28px;
@@ -344,6 +365,40 @@
     @keyframes notify-flash {
       0%, 100% { background: var(--accent-soft); }
       50% { background: #f59e0b; color: #000; border-color: #fbbf24; }
+    }
+
+    .auto-approve-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 6px;
+      background: transparent;
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      border-radius: 5px;
+      cursor: pointer;
+      flex-shrink: 0;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-family: inherit;
+      white-space: nowrap;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .auto-approve-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+      border-color: var(--border-med);
+    }
+    .auto-approve-btn.on {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border-color: rgba(52, 211, 153, 0.5);
+    }
+    .auto-approve-btn.on:hover {
+      background: rgba(16, 185, 129, 0.28);
+      color: #fff;
     }
 
     .voice-overlay {
@@ -497,12 +552,96 @@
       border: 1px solid var(--border-med);
       border-radius: 8px;
       padding: 4px;
-      min-width: 196px;
+      min-width: 156px;
       z-index: 80;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
       display: none;
     }
     .actions-menu.open { display: block; }
+    .actions-menu .menu-divider {
+      height: 1px;
+      background: var(--border-subtle);
+      margin: 4px 6px;
+    }
+    .actions-menu .menu-section-label {
+      padding: 5px 10px 3px;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      user-select: none;
+    }
+    .actions-menu .menu-group {
+      position: relative;
+    }
+    .actions-menu .menu-group-trigger {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      background: transparent;
+      color: var(--text-primary);
+      border: none;
+      padding: 7px 10px;
+      text-align: left;
+      font-size: 12px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      border-radius: 5px;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .actions-menu .menu-group-trigger .group-label { flex: 1; }
+    .actions-menu .menu-group-trigger .group-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+    .actions-menu .menu-group[data-group="design"] .group-dot { background: #a78bfa; }
+    .actions-menu .menu-group[data-group="dev"] .group-dot { background: #60a5fa; }
+    .actions-menu .menu-group[data-group="review"] .group-dot { background: #34d399; }
+    .actions-menu .menu-group[data-group="test"] .group-dot { background: #fbbf24; }
+    .actions-menu .menu-group[data-group="loop"] .group-dot { background: #fb923c; }
+    .actions-menu .menu-group.current-role > .menu-group-trigger {
+      background: rgba(255, 255, 255, 0.05);
+      font-weight: 600;
+    }
+    .actions-menu .menu-group:hover > .menu-group-trigger,
+    .actions-menu .menu-group.open > .menu-group-trigger {
+      background: var(--accent-soft);
+      color: #fff;
+    }
+    .actions-submenu {
+      position: absolute;
+      top: -5px;
+      right: calc(100% + 6px);
+      background: rgba(20, 24, 33, 0.98);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border-med);
+      border-radius: 8px;
+      padding: 4px;
+      min-width: 186px;
+      z-index: 85;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      display: none;
+    }
+    /* Hover bridge so moving mouse into left flyout doesn't close it */
+    .actions-submenu::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      right: -8px;
+      width: 10px;
+    }
+    .actions-menu .menu-group:hover > .actions-submenu,
+    .actions-menu .menu-group.open > .actions-submenu {
+      display: block;
+    }
     .actions-menu .menu-item {
       display: flex;
       align-items: center;
@@ -521,6 +660,8 @@
       white-space: nowrap;
       transition: background 0.12s ease, color 0.12s ease;
     }
+    .actions-menu .menu-item.danger { color: #fca5a5; }
+    .actions-menu .menu-item.danger:hover { background: rgba(239, 68, 68, 0.22); color: #fff; }
     .actions-menu .menu-item svg.ic { color: var(--text-secondary); }
     .actions-menu .menu-item:hover {
       background: var(--accent-soft);
@@ -532,17 +673,6 @@
       font-style: italic;
       padding: 6px 10px;
       font-size: 11px;
-    }
-    .action-btn.act-reply {
-      background: rgba(16, 185, 129, 0.16);
-      color: #6ee7b7;
-      border-color: rgba(52, 211, 153, 0.38);
-      cursor: pointer;
-    }
-    .action-btn.act-reply:hover {
-      background: rgba(16, 185, 129, 0.28);
-      color: #fff;
-      border-color: #34d399;
     }
     .loop-pill {
       display: inline-flex;
@@ -712,6 +842,94 @@
     }
     .btn-secondary:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
 
+    .discuss-field { margin-bottom: 14px; }
+    .discuss-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 7px;
+    }
+    .discuss-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .discuss-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 7px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-med);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .discuss-pill input { display: none; }
+    .discuss-pill:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+    .discuss-pill.selected {
+      background: var(--accent-soft);
+      border-color: rgba(91, 140, 255, 0.55);
+      color: #dbeafe;
+    }
+    .discuss-pill[data-role="design"].selected {
+      background: rgba(139, 92, 246, 0.22);
+      border-color: rgba(167, 139, 250, 0.55);
+      color: #d8b4fe;
+    }
+    .discuss-pill[data-role="dev"].selected {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: rgba(96, 165, 250, 0.55);
+      color: #93c5fd;
+    }
+    .discuss-pill[data-role="review"].selected {
+      background: rgba(16, 185, 129, 0.2);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #6ee7b7;
+    }
+    .discuss-pill[data-role="test"].selected {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: #fcd34d;
+    }
+    .discuss-pill.disabled {
+      opacity: 0.32;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+    .btn-primary:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .discuss-input {
+      width: 100%;
+      background: var(--bg-term);
+      border: 1px solid var(--border-med);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12.5px;
+      padding: 8px 11px;
+      border-radius: 7px;
+      outline: none;
+    }
+    .discuss-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.18);
+    }
+    .discuss-error {
+      color: #fca5a5;
+      font-size: 11.5px;
+      min-height: 15px;
+      margin-top: 6px;
+    }
+
     .cell-body {
       flex: 1;
       position: relative;
@@ -721,13 +939,18 @@
     }
     .tab-pane {
       flex: 1;
-      padding: 4px 6px;
+      padding: 0;
       overflow: hidden;
       min-height: 0;
       display: flex;
       flex-direction: column;
     }
-    .tab-pane > .xterm { flex: 1; min-height: 0; }
+    .tab-pane > .xterm {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      padding: 4px 6px;
+    }
 
     .cell-term {
       flex: 1;
@@ -812,6 +1035,7 @@
       <p class="modal-hint">Sent when you trigger an action from the <b>Actions</b> menu in each tab. Non-empty environment variable names are automatically appended.</p>
       <div class="modal-tabs">
         <button class="modal-tab active" data-tab="design">Design</button>
+        <button class="modal-tab" data-tab="designreview">Review Design</button>
         <button class="modal-tab" data-tab="ticket">Ticket / Spec</button>
         <button class="modal-tab" data-tab="build">Build</button>
         <button class="modal-tab" data-tab="review">Review</button>
@@ -823,6 +1047,7 @@
         <button class="modal-tab" data-tab="superreview">Super Review</button>
       </div>
       <textarea id="prompts-design" class="modal-area active" spellcheck="false" placeholder="No design prompt set."></textarea>
+      <textarea id="prompts-designreview" class="modal-area" spellcheck="false" placeholder="No design review prompt set."></textarea>
       <textarea id="prompts-ticket" class="modal-area" spellcheck="false" placeholder="No ticket/spec prompt set."></textarea>
       <textarea id="prompts-build" class="modal-area" spellcheck="false" placeholder="No build prompt set."></textarea>
       <textarea id="prompts-review" class="modal-area" spellcheck="false" placeholder="No review prompt set."></textarea>
@@ -850,6 +1075,37 @@
         <div style="flex:1"></div>
         <button id="env-cancel" class="btn-secondary">Cancel</button>
         <button id="env-save" class="btn-primary">Save</button>
+      </div>
+    </div>
+  </div>
+  <div id="discuss-modal" class="modal hidden">
+    <div class="modal-content" style="width: 390px;">
+      <h3>Compare &amp; Agree</h3>
+      <p class="modal-hint">Pick 2+ tabs to compare notes and agree on one result (read-only, no code edits).</p>
+      <div class="discuss-field">
+        <span class="discuss-label">Tabs</span>
+        <div id="discuss-tabs" class="discuss-pills">
+          <label class="discuss-pill" data-role="design"><input type="checkbox" value="design">Design</label>
+          <label class="discuss-pill" data-role="dev"><input type="checkbox" value="dev">Build</label>
+          <label class="discuss-pill" data-role="review"><input type="checkbox" value="review">Review</label>
+          <label class="discuss-pill" data-role="test"><input type="checkbox" value="test">Test</label>
+        </div>
+      </div>
+      <div class="discuss-field">
+        <span class="discuss-label">Comparing</span>
+        <div id="discuss-mode" class="discuss-pills">
+          <label class="discuss-pill selected" data-mode="review"><input type="radio" name="discuss-mode" value="review" checked>Reviews</label>
+          <label class="discuss-pill" data-mode="design"><input type="radio" name="discuss-mode" value="design">Designs</label>
+        </div>
+      </div>
+      <div class="discuss-field" style="margin-bottom: 4px;">
+        <input id="discuss-topic" class="discuss-input" type="text" spellcheck="false" autocomplete="off" placeholder="Optional note (e.g. MR 4439 comments)">
+        <div id="discuss-error" class="discuss-error"></div>
+      </div>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="discuss-cancel" class="btn-secondary">Cancel</button>
+        <button id="discuss-start" class="btn-primary" disabled>Start</button>
       </div>
     </div>
   </div>
