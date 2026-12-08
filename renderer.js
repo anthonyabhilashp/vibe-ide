@@ -1996,7 +1996,7 @@ const PERM_PROMPT_PATTERNS = [
   /\bconfirm the command is safe\b/i,
   /\bdo you want to (proceed|run|allow|execute|create|edit|make this edit|overwrite|delete|read|write|fetch|use)\b/i,
   /\bwould you like to (run|proceed|apply|execute|allow)\b/i,
-  /\ballow (once|for this session|always|this (action|command|tool|edit|read|write)|all (edits|commands|tools)|outside workspace)\b/i,
+  /\ballow (once|for this session|always|this (action|command|tool|edit|read|write)|all (edits|commands|tools)|outside workspace|access to this (file|directory|folder|path))\b/i,
   /\bpermission (required|needed)\b/i,
   /\breason:\s*outside workspace\b/i,
   /\bapprove (and run|this|command|action|tool)\b/i,
@@ -2108,8 +2108,6 @@ setInterval(() => {
         if (permAlerted.has(key)) clearPermAlert(slotId, role);
         continue;
       }
-      if (permDismissedSig.get(key) === perm.sig) continue;
-
       const act = ptyActivity.get(key);
       if (!act || !act.hadBurst) continue;
       if (now - act.lastDataAt < PERM_IDLE_MS) continue;
@@ -2118,15 +2116,17 @@ setInterval(() => {
         const lastAuto = autoApproveLastAt.get(key) || 0;
         if (now - lastAuto >= AUTO_APPROVE_COOLDOWN_MS) {
           autoApproveLastAt.set(key, now);
-          permDismissedSig.set(key, perm.sig);
           act.hadBurst = false;
           window.api.write(key, '\r');
+          ptyRecentText.delete(key);
           clearPermAlert(slotId, role);
           flashMessage(slotId, `Auto-approved (${ROLE_LABELS[role] || role})`, 1400);
         }
         firedPerm = true;
         break;
       }
+
+      if (permDismissedSig.get(key) === perm.sig) continue;
 
       if (!notifyEnabled.has(slotId)) continue;
       if (permAlerted.get(key) === perm.sig) continue;

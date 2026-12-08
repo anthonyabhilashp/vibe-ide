@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, systemPreferences, Menu, powerSaveB
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const pty = require('node-pty');
 
 // Keep timers, xterm buffers, and Web Audio running when covered by another app/browser
@@ -14,6 +14,8 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const ptys = new Map();
 let state = { slots: ['t1'], projects: {} };
 let stateFile;
+let pipelines = [];
+let pipelinesFile;
 let mainWindow;
 
 const ROLES = ['design', 'dev', 'review', 'test'];
@@ -748,6 +750,11 @@ function ensureGitLocalExclude(folder, pattern) {
       const m = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m);
       if (!m) return;
       gitDir = path.resolve(folder, m[1].trim());
+      const commonDirFile = path.join(gitDir, 'commondir');
+      if (fs.existsSync(commonDirFile)) {
+        const relCommon = fs.readFileSync(commonDirFile, 'utf8').trim();
+        if (relCommon) gitDir = path.resolve(gitDir, relCommon);
+      }
     }
     const infoDir = path.join(gitDir, 'info');
     if (!fs.existsSync(infoDir)) fs.mkdirSync(infoDir, { recursive: true });
@@ -776,15 +783,23 @@ function ensureGitLocalExclude(folder, pattern) {
     return { ok: true, dir };
   });
 
+  function isAllowedBusPath(resolved) {
+    const allowedRoots = [path.join(os.homedir(), '.vibe-ide', 'bus')];
+    for (const p of Object.values(state.projects || {})) {
+      if (p && p.folder) allowedRoots.push(path.join(p.folder, '.vibe-bus'));
+    }
+    for (const pipe of pipelines || []) {
+      if (pipe && pipe.busDir) allowedRoots.push(path.resolve(pipe.busDir));
+      if (pipe && pipe.cwd) allowedRoots.push(path.join(pipe.cwd, '.vibe-bus'));
+    }
+    return allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+  }
+
   ipcMain.handle('bus:checkTurn', (_e, { dir, filename }) => {
     try {
       if (!dir || !filename) return { exists: false };
       const resolved = path.resolve(dir, filename);
-      const allowedRoots = [path.join(os.homedir(), '.vibe-ide', 'bus')];
-      for (const p of Object.values(state.projects || {})) {
-        if (p && p.folder) allowedRoots.push(path.join(p.folder, '.vibe-bus'));
-      }
-      if (!allowedRoots.some((root) => resolved.startsWith(root + path.sep))) return { exists: false };
+      if (!isAllowedBusPath(resolved)) return { exists: false };
       if (!fs.existsSync(resolved)) return { exists: false };
       const st = fs.statSync(resolved);
       if (!st.isFile() || st.size === 0) return { exists: false };
@@ -794,6 +809,218 @@ function ensureGitLocalExclude(folder, pattern) {
     } catch (_) {
       return { exists: false };
     }
+  });
+
+  ipcMain.handle('pipeline:list', () => pipelines);
+
+  ipcMain.handle('pipeline:save', (_e, list) => {
+    if (Array.isArray(list)) {
+      pipelines = list.slice(0, 50);
+      persistPipelines();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('pipeline:getConfig', () => {
+    try {
+      const cfgFile = path.join(app.getPath('userData'), 'pipeline-config.json');
+      if (fs.existsSync(cfgFile)) return JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    } catch (_) {}
+    return {};
+  });
+
+  ipcMain.handle('pipeline:setConfig', (_e, cfg) => {
+    try {
+      const cfgFile = path.join(app.getPath('userData'), 'pipeline-config.json');
+      const prev = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+      const next = { ...prev, ...(cfg && typeof cfg === 'object' ? cfg : {}) };
+      fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2));
+      return { ok: true, config: next };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('pipeline:readArtifact', (_e, { dir, filename }) => {
+    try {
+      if (!dir || !filename) return { ok: false, error: 'missing path' };
+      const resolved = path.resolve(dir, filename);
+      if (!isAllowedBusPath(resolved)) return { ok: false, error: 'path not allowed' };
+      if (!fs.existsSync(resolved)) return { ok: false, error: 'file not found' };
+      return { ok: true, content: fs.readFileSync(resolved, 'utf8') };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('pipeline:writePrompt', (_e, { dir, filename, content }) => {
+    try {
+      if (!dir || !filename) return { ok: false, error: 'missing path' };
+      const resolved = path.resolve(dir, filename);
+      if (!isAllowedBusPath(resolved)) return { ok: false, error: 'path not allowed' };
+      fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(resolved, String(content || ''), 'utf8');
+      return { ok: true, path: resolved };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('pipeline:prepareWorktree', (_e, { id, repoFolder, branchName, useWorktree }) => {
+    try {
+      if (!repoFolder || !fs.existsSync(repoFolder)) {
+        return { ok: false, error: 'Repository folder does not exist' };
+      }
+      const safeId = sanitize(id || `p-${Date.now()}`).replace(/\//g, '-') || `p-${Date.now()}`;
+      const safeBranch = (branchName || `pipe/${safeId}`).trim().replace(/[^a-zA-Z0-9._/-]/g, '-').replace(/^-+|-+$/g, '');
+      let cwd = repoFolder;
+      let isWorktree = false;
+      let actualBranch = safeBranch;
+
+      if (useWorktree) {
+        let gitRoot = '';
+        try {
+          gitRoot = execFileSync('git', ['-C', repoFolder, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        } catch (_) {}
+
+        if (gitRoot) {
+          const parentDir = path.dirname(gitRoot);
+          const repoBase = path.basename(gitRoot);
+          const wtRoot = path.join(parentDir, `${repoBase}-worktrees`);
+          fs.mkdirSync(wtRoot, { recursive: true });
+          const wtPath = path.join(wtRoot, safeId);
+
+          if (!fs.existsSync(wtPath)) {
+            // Fetch latest origin so the pipeline starts on up-to-date origin/main (non-fatal if offline)
+            try {
+              execFileSync('git', ['-C', gitRoot, 'fetch', 'origin'], { stdio: 'ignore', timeout: 15000 });
+            } catch (_) {}
+
+            // Determine base ref (origin/main -> main -> HEAD)
+            let baseRef = 'HEAD';
+            for (const candidate of ['origin/main', 'origin/master', 'main', 'master']) {
+              try {
+                execFileSync('git', ['-C', gitRoot, 'rev-parse', '--verify', '--quiet', candidate], { stdio: 'ignore' });
+                baseRef = candidate;
+                break;
+              } catch (_) {}
+            }
+            // Check if branch already exists locally
+            let branchExists = false;
+            try {
+              execFileSync('git', ['-C', gitRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${safeBranch}`], { stdio: 'ignore' });
+              branchExists = true;
+            } catch (_) {}
+
+            if (branchExists) {
+              execFileSync('git', ['-C', gitRoot, 'worktree', 'add', wtPath, safeBranch], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            } else {
+              execFileSync('git', ['-C', gitRoot, 'worktree', 'add', '-b', safeBranch, wtPath, baseRef], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            }
+          }
+          cwd = wtPath;
+          isWorktree = true;
+        }
+      }
+
+      ensureGitLocalExclude(cwd, '.vibe-bus/');
+      const busDir = path.join(cwd, '.vibe-bus', `pipe-${safeId}`);
+      fs.mkdirSync(busDir, { recursive: true, mode: 0o700 });
+      return { ok: true, cwd, branch: actualBranch, isWorktree, busDir };
+    } catch (err) {
+      const msg = (err.stderr && String(err.stderr).trim()) || err.message || 'Failed to prepare worktree';
+      return { ok: false, error: msg };
+    }
+  });
+
+  ipcMain.handle('pipeline:removeWorktree', (_e, { repoFolder, worktreePath }) => {
+    try {
+      if (!repoFolder || !worktreePath || repoFolder === worktreePath) return { ok: true };
+      if (fs.existsSync(worktreePath)) {
+        execFileSync('git', ['-C', repoFolder, 'worktree', 'remove', '--force', worktreePath], { stdio: 'ignore' });
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  function parseGitlabMrUrl(mrUrl) {
+    try {
+      const u = new URL(String(mrUrl || '').trim());
+      const m = u.pathname.match(/^\/(.+?)\/-\/merge_requests\/(\d+)/);
+      if (!m) return null;
+      return {
+        origin: u.origin,
+        projectPath: encodeURIComponent(m[1]),
+        mrIid: m[2],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function gitlabToken() {
+    const vars = nonEmptyEnvVars();
+    return vars.GITLAB_TOKEN || vars.GITLAB_API_TOKEN || vars.GITLAB_PRIVATE_TOKEN || process.env.GITLAB_TOKEN || '';
+  }
+
+  async function gitlabRequest(url, method = 'GET') {
+    const token = gitlabToken();
+    if (!token) return { ok: false, error: 'GITLAB_TOKEN not set in Env' };
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: { 'PRIVATE-TOKEN': token, 'Accept': 'application/json' },
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch (_) {}
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: (data && data.message) || text.slice(0, 200) || `HTTP ${res.status}` };
+      }
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err.message || 'GitLab request failed' };
+    }
+  }
+
+  ipcMain.handle('gitlab:getMrJobs', async (_e, { mrUrl }) => {
+    const parsed = parseGitlabMrUrl(mrUrl);
+    if (!parsed) return { ok: false, error: 'Invalid GitLab MR URL' };
+    const pRes = await gitlabRequest(`${parsed.origin}/api/v4/projects/${parsed.projectPath}/merge_requests/${parsed.mrIid}/pipelines?per_page=5`);
+    if (!pRes.ok) return pRes;
+    const list = Array.isArray(pRes.data) ? pRes.data : [];
+    if (list.length === 0) return { ok: true, pipeline: null, jobs: [] };
+    const latest = list[0];
+    const jRes = await gitlabRequest(`${parsed.origin}/api/v4/projects/${parsed.projectPath}/pipelines/${latest.id}/jobs?per_page=100`);
+    if (!jRes.ok) return jRes;
+    const jobs = (Array.isArray(jRes.data) ? jRes.data : []).map((j) => ({
+      id: j.id,
+      name: j.name,
+      stage: j.stage,
+      status: j.status,
+      web_url: j.web_url,
+      duration: j.duration,
+      allow_failure: !!j.allow_failure,
+    }));
+    return {
+      ok: true,
+      pipeline: { id: latest.id, status: latest.status, web_url: latest.web_url },
+      jobs,
+    };
+  });
+
+  ipcMain.handle('gitlab:playJob', async (_e, { mrUrl, jobId }) => {
+    const parsed = parseGitlabMrUrl(mrUrl);
+    if (!parsed || !jobId) return { ok: false, error: 'Invalid MR URL or jobId' };
+    return gitlabRequest(`${parsed.origin}/api/v4/projects/${parsed.projectPath}/jobs/${jobId}/play`, 'POST');
+  });
+
+  ipcMain.handle('gitlab:retryJob', async (_e, { mrUrl, jobId }) => {
+    const parsed = parseGitlabMrUrl(mrUrl);
+    if (!parsed || !jobId) return { ok: false, error: 'Invalid MR URL or jobId' };
+    return gitlabRequest(`${parsed.origin}/api/v4/projects/${parsed.projectPath}/jobs/${jobId}/retry`, 'POST');
   });
 
   ipcMain.handle('state:get', () => state);
@@ -942,6 +1169,17 @@ function ensureGitLocalExclude(folder, pattern) {
     if (p) { try { p.resize(cols, rows); } catch (_) {} }
   });
 
+  ipcMain.handle('pty:kill', (_e, { idOrPrefix }) => {
+    if (!idOrPrefix) return { ok: false };
+    for (const [k, p] of Array.from(ptys.entries())) {
+      if (k === idOrPrefix || k.startsWith(idOrPrefix)) {
+        try { p.kill(); } catch (_) {}
+        ptys.delete(k);
+      }
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle('voice:transcribe', async (_e, arrayBuf) => {
     try {
       const bin = findWhisperBinary();
@@ -994,8 +1232,27 @@ function pruneOldBusSessions(maxAgeDays = 7) {
   }
 }
 
+function loadPipelines() {
+  const userData = app.getPath('userData');
+  pipelinesFile = path.join(userData, 'pipelines.json');
+  if (fs.existsSync(pipelinesFile)) {
+    try {
+      const loaded = JSON.parse(fs.readFileSync(pipelinesFile, 'utf8'));
+      if (Array.isArray(loaded)) pipelines = loaded;
+    } catch (_) {}
+  }
+}
+
+function persistPipelines() {
+  if (!pipelinesFile) return;
+  try {
+    fs.writeFileSync(pipelinesFile, JSON.stringify(pipelines, null, 2));
+  } catch (_) {}
+}
+
 app.whenReady().then(async () => {
   loadState();
+  loadPipelines();
   loadPrompts();
   loadEnvVars();
   pruneOldBusSessions(7);
